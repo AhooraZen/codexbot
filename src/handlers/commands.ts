@@ -1,0 +1,2038 @@
+import { readdir, realpath, stat } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
+import type { Bot, Context } from "grammy";
+import type { Message } from "grammy/types";
+import type { AcpSessionSummary } from "../acp/types";
+import {
+	CODEX_DEFAULT_CONTEXT_LIMIT,
+	fetchCodexEnvironment,
+	formatTokenCount,
+	resolveContextUsage,
+} from "../acp/usage";
+import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
+import { chatKey, normalizeThreadId } from "../store";
+import {
+	abortActiveTurn,
+	cleanupTurnArtifacts,
+	getActiveTurn,
+} from "../telegram/utils/active-turns";
+import { renderProgressBar } from "../telegram/utils/formatter/persian";
+import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
+import { sendRichMessage } from "../telegram/utils/rich-dispatch";
+import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
+import { cleanErrorMessage } from "../utils/secret-redactor";
+import {
+	type ActiveSessionHandle,
+	applyPersistedSettings,
+	applyThoughtLevelWithFallback,
+	type BotDeps,
+	ensureChatSession,
+	formatModelWithEffort,
+	resumeChatSession,
+	runTurn,
+	startFreshChatSession,
+} from "./turn";
+
+export const BOT_MENU_COMMANDS = [
+	{ command: "start", description: "Dashboard & help" },
+	{ command: "usage", description: "Session context & token usage" },
+	{ command: "new", description: "New Codex session" },
+	{ command: "sessions", description: "Browse, search & resume sessions" },
+	{ command: "model", description: "Switch model" },
+	{ command: "effort", description: "Switch thinking level" },
+	{ command: "mode", description: "Switch execution mode" },
+	{ command: "cwd", description: "Show or change workspace directory" },
+	{ command: "ls", description: "Browse workspace files" },
+	{ command: "send", description: "Send a local file to Telegram" },
+	{ command: "fork", description: "Fork current session" },
+	{ command: "status", description: "Session & context status" },
+	{ command: "compact", description: "Compact session context" },
+	{ command: "env", description: "MCP servers & runtime env" },
+	{ command: "commands", description: "List Codex slash commands" },
+	{ command: "steer", description: "Redirect active turn mid-flight" },
+	{ command: "stop", description: "Cancel active turn" },
+] as const;
+
+export const BUILTIN_BOT_COMMANDS = new Set<string>([
+	"start",
+	"help",
+	"usage",
+	"new",
+	"sessions",
+	"resume",
+	"fork",
+	"model",
+	"effort",
+	"mode",
+	"cwd",
+	"cd",
+	"add_dir",
+	"dirs",
+	"ls",
+	"send",
+	"status",
+	"compact",
+	"env",
+	"commands",
+	"steer",
+	"s",
+	"stop",
+]);
+
+interface SessionPageCacheEntry {
+	readonly sessions: readonly AcpSessionSummary[];
+	readonly filterQuery?: string;
+	readonly epoch: number;
+	readonly cachedAt: number;
+}
+
+const SESSION_PAGE_CACHE_TTL_MS = 15_000;
+
+const SESSIONS_PER_PAGE = 6;
+const COMMANDS_PER_PAGE = 14;
+const sessionPageCache = new Map<string, SessionPageCacheEntry>();
+const modelOptionCache = new Map<string, readonly string[]>();
+let sessionCacheEpoch = 0;
+
+function getThreadId(ctx: Context): number | undefined {
+	return normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
+}
+
+function getCommandArgs(ctx: Context): string {
+	const raw = (ctx.message?.text ?? "").trim();
+	const spaceIdx = raw.search(/\s/);
+	return spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+}
+
+async function resolveExistingDirectory(rawPath: string, baseCwd: string): Promise<string | null> {
+	const trimmed = expandHome(rawPath.trim());
+	if (!trimmed) return null;
+	const target = resolve(baseCwd, trimmed);
+	try {
+		return (await stat(target)).isDirectory() ? target : null;
+	} catch {
+		return null;
+	}
+}
+
+function sanitizeFooterText(text: string): string {
+	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function formatDurationUptime(ms: number): string {
+	if (ms <= 0) return "not running";
+	const sec = Math.floor(ms / 1000);
+	const h = Math.floor(sec / 3600);
+	const m = Math.floor((sec % 3600) / 60);
+	const s = sec % 60;
+	if (h > 0) return `${h}h ${m}m`;
+	if (m > 0) return `${m}m ${s}s`;
+	return `${s}s`;
+}
+
+interface RichBtnSpec {
+	readonly text: string;
+	readonly type?: "callback_data" | "copy_text" | "url";
+	readonly data?: string;
+	readonly copyText?: string;
+	readonly url?: string;
+	readonly style?: "primary" | "success" | "danger";
+}
+
+function escapeCell(s: string): string {
+	return s.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
+}
+
+function formatIsoTimestampTag(iso?: string): string {
+	if (!iso) return "-";
+	const ms = Date.parse(iso);
+	if (!Number.isFinite(ms)) return "-";
+	const unix = Math.floor(ms / 1000);
+	const fallback = iso.slice(0, 16).replace("T", " ");
+	return `<tg-time unix="${unix}" format="r">${fallback}</tg-time>`;
+}
+
+function formatBytesHuman(bytes: number): string {
+	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+	if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}K`;
+	return `${bytes}B`;
+}
+
+async function resolveAllowedDirectory(
+	rawPath: string,
+	cwd: string,
+	allowedRoots: readonly string[],
+): Promise<string | null> {
+	const candidate = resolve(cwd, expandHome(rawPath.trim()) || ".");
+	try {
+		const realTarget = await realpath(candidate);
+		if (!(await stat(realTarget)).isDirectory()) return null;
+		const resolvedRoots = await Promise.all(
+			allowedRoots.map((root) => realpath(root).catch(() => null)),
+		);
+		const inBounds = resolvedRoots.some(
+			(realRoot) =>
+				realRoot !== null &&
+				(realTarget === realRoot || realTarget.startsWith(`${realRoot}${sep}`)),
+		);
+		return inBounds ? realTarget : null;
+	} catch {
+		return null;
+	}
+}
+
+function renderButtonRows(rows: ReadonlyArray<ReadonlyArray<RichBtnSpec>>): string {
+	return rows
+		.filter((r) => r.length > 0)
+		.map((row) => {
+			const btns = row
+				.map((b) => {
+					const styleAttr = b.style ? ` style="${b.style}"` : "";
+					if (b.type === "copy_text") {
+						return `<tg-button type="copy_text"${styleAttr} text="${escapeHtml(b.copyText ?? "")}">${escapeHtml(b.text)}</tg-button>`;
+					}
+					if (b.type === "url") {
+						return `<tg-button type="url"${styleAttr} url="${escapeHtml(b.url ?? "")}">${escapeHtml(b.text)}</tg-button>`;
+					}
+					return `<tg-button type="callback_data"${styleAttr} data="${escapeHtml(b.data ?? "")}">${escapeHtml(b.text)}</tg-button>`;
+				})
+				.join("");
+			return `<tg-button-row>${btns}</tg-button-row>`;
+		})
+		.join("\n");
+}
+
+async function buildDashboardView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	extraSection?: string,
+	userId?: number,
+) {
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+	const activeTurn = getActiveTurn(chatId, userId);
+	let cache = rec.sessionId ? deps.acp.getSessionCache(rec.sessionId) : undefined;
+	if (!cache && rec.sessionId && !activeTurn) {
+		const handle = await ensureChatSession(deps, chatId, threadId).catch(() => null);
+		if (handle) cache = deps.acp.getSessionCache(handle.sessionId);
+	}
+
+	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const modelLabel =
+		modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
+		cache?.models?.currentModelId ??
+		rec.modelId ??
+		"default";
+	const effortLabel =
+		effortOpt?.options.find((o) => o.value === effortOpt.currentValue)?.name ??
+		rec.thoughtLevel ??
+		"default";
+	const modeLabel = cache?.modes?.currentModeId ?? rec.modeId ?? "default";
+
+	const hasLiveUsage = Boolean(cache?.usage);
+	const ctxUsage = hasLiveUsage ? resolveContextUsage(cache?.usage) : undefined;
+	const bar = ctxUsage
+		? renderProgressBar(ctxUsage.limit > 0 ? Math.min(1, ctxUsage.used / ctxUsage.limit) : 0, 10)
+		: "";
+	const contextCell = ctxUsage
+		? `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`
+		: rec.sessionId
+			? "_unknown (syncs after next turn)_"
+			: `_0/${formatTokenCount(CODEX_DEFAULT_CONTEXT_LIMIT)} (new session)_`;
+
+	const sidShort = rec.sessionId ? `\`${rec.sessionId.slice(0, 8)}\`` : "_auto on prompt_";
+	const title = cache?.title ?? rec.title;
+	const tier = cache?.tierName ? ` · ${cache.tierName}` : "";
+
+	const turnRow: Array<[string, string]> = activeTurn
+		? [
+				[
+					"Turn",
+					`● Running since <tg-time unix="${Math.floor(activeTurn.startedAt / 1000)}" format="r">${formatDurationUptime(Date.now() - activeTurn.startedAt)}</tg-time>${activeTurn.statusNote ? ` — ${escapeCell(activeTurn.statusNote)}` : ""}`,
+				],
+			]
+		: [];
+
+	const tableRows: Array<[string, string]> = [
+		...turnRow,
+		["Session", title ? `${sidShort} — ${escapeCell(title)}` : sidShort],
+		["Workspace", `\`${escapeCell(rec.cwd)}\``],
+		...(rec.additionalDirs.length > 0
+			? [["Extra dirs", rec.additionalDirs.map((d) => `\`${escapeCell(d)}\``).join(", ")] as [string, string]]
+			: []),
+		["Model", `\`${escapeCell(modelLabel)}\``],
+		["Effort", `\`${escapeCell(effortLabel)}\``],
+		["Mode", `\`${escapeCell(modeLabel)}\``],
+		["Context", contextCell],
+		[
+			"ACP",
+			deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby",
+		],
+	];
+
+	const table = [
+		"| Field | Value |",
+		"|:------|:------|",
+		...tableRows.map(([k, v]) => `| **${k}** | ${v} |`),
+	].join("\n");
+
+	const buttons: RichBtnSpec[][] = [
+		...(activeTurn
+			? [[{ text: "Stop Active Turn", data: "turn:stop", style: "danger" as const }]]
+			: []),
+		[
+			{ text: "Model", data: "menu:model", style: "primary" },
+			{ text: "Effort", data: "menu:effort" },
+			{ text: "Mode", data: "menu:mode" },
+		],
+		[
+			{ text: "Usage", data: "menu:usage" },
+			{ text: "Compact", data: "menu:compact" },
+			{ text: "Sessions", data: "menu:sessions" },
+			{ text: "New Session", data: "sess:new", style: "success" },
+		],
+		[
+			{ text: "Env", data: "menu:env" },
+			{ text: "Commands", data: "menu:commands" },
+			{ text: "Refresh", data: "menu:status" },
+		],
+		...(rec.sessionId
+			? [
+					[
+						{
+							text: "Copy CLI Resume",
+							type: "copy_text" as const,
+							copyText: `codex resume ${rec.sessionId}`,
+						},
+						{ text: "Fork Session", data: "sess:fork" },
+					],
+				]
+			: []),
+	];
+
+	const footerText = rec.sessionId
+		? `Codex ACP · CLI resume ==codex resume ${sanitizeFooterText(rec.sessionId.slice(0, 8))}==`
+		: "Codex ACP · ==CLI-shared sessions==";
+
+	const md = [
+		`## Codex ACP${tier}`,
+		"",
+		table,
+		...(extraSection ? ["", extraSection] : []),
+		"",
+		`<footer>${footerText}</footer>`,
+		"",
+		renderButtonRows(buttons),
+	].join("\n");
+	return { md };
+}
+
+const DEFAULT_EFFORT_OPTIONS = [
+	{ value: "low", name: "Low" },
+	{ value: "medium", name: "Medium" },
+	{ value: "high", name: "High" },
+	{ value: "xhigh", name: "Extra" },
+] as const;
+
+function getModelOptions(
+	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
+): Array<{ value: string; label: string }> {
+	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
+	return (
+		modelOpt?.options.map((o) => ({ value: o.value, label: o.name })) ??
+		cache?.models?.availableModels.map((m) => ({ value: m.modelId, label: m.name })) ??
+		[]
+	);
+}
+
+function getEffortOptions(
+	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
+): Array<{ value: string; name: string }> {
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	return effortOpt ? effortOpt.options : [...DEFAULT_EFFORT_OPTIONS];
+}
+
+function resolveCurrentModelInfo(
+	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
+	fallbackModelId?: string | null,
+): { value: string; label: string } {
+	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
+	const value = modelOpt?.currentValue ?? cache?.models?.currentModelId ?? fallbackModelId ?? "";
+	const options = getModelOptions(cache);
+	const label = options.find((o) => o.value === value)?.label ?? (value || "unknown");
+	return { value, label };
+}
+
+function formatEffortDisplayName(raw: string): string {
+	const trimmed = raw.trim();
+	const lower = trimmed.toLowerCase();
+	if (lower === "xhigh") return "XHigh";
+	if (lower === "low") return "Low";
+	if (lower === "medium") return "Medium";
+	if (lower === "high") return "High";
+	if (lower === "none") return "None";
+	if (lower === "off") return "Off";
+	if (lower === "extra") return "Extra";
+	return trimmed;
+}
+
+function modelCallbackData(value: string, idx: number): string {
+	const directData = `model:set:${value}`;
+	return Buffer.byteLength(directData, "utf8") <= 64 ? directData : `model:seti:${idx}`;
+}
+
+async function applyModelSelection(
+	deps: BotDeps,
+	key: string,
+	session: ActiveSessionHandle,
+	modelVal: string,
+): Promise<{ requestedEffort: string | null; appliedEffort: string | null }> {
+	const beforeCache = deps.acp.getSessionCache(session.sessionId);
+	const hasModelConfig = beforeCache?.configOptions.some((o) => o.id === "model");
+	const currentEffort =
+		beforeCache?.configOptions.find((o) => o.id === "thought_level")?.currentValue ?? null;
+	if (hasModelConfig) {
+		await deps.acp.setConfigOption(session.sessionId, "model", modelVal);
+	} else {
+		await deps.acp.setModel(session.sessionId, modelVal);
+	}
+	deps.store.updateSettings(key, deps.config.defaultCwd, { modelId: modelVal });
+	const savedEffort = deps.store.getChatSession(key)?.thoughtLevel ?? currentEffort;
+	const appliedEffort = savedEffort
+		? await applyThoughtLevelWithFallback(deps.acp, session.sessionId, savedEffort)
+		: null;
+	return { requestedEffort: savedEffort, appliedEffort };
+}
+
+async function buildModelView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
+	const key = chatKey(chatId, threadId);
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const options = getModelOptions(cache);
+	const { value: current, label: modelLabel } = resolveCurrentModelInfo(
+		cache,
+		session.record.modelId,
+	);
+
+	modelOptionCache.set(
+		key,
+		options.map((o) => o.value),
+	);
+
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOptions = getEffortOptions(cache);
+	const currentEffort = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
+
+	const rows: RichBtnSpec[][] = [];
+	for (let i = 0; i < options.length; i += 2) {
+		const pair = options.slice(i, i + 2);
+		rows.push(
+			pair.map((item, j) => {
+				const idx = i + j;
+				const active = item.value === current;
+				return {
+					text: active ? `✓ ${item.label}` : item.label,
+					data: modelCallbackData(item.value, idx),
+					...(active ? { style: "primary" as const } : {}),
+				};
+			}),
+		);
+	}
+	if (effortOptions.length > 0) {
+		rows.push(
+			effortOptions.map((opt) => {
+				const active = opt.value === currentEffort;
+				return {
+					text: active ? `✓ ${opt.name}` : opt.name,
+					data: `model:effort:${opt.value}`,
+					...(active ? { style: "success" as const } : {}),
+				};
+			}),
+		);
+	}
+	rows.push([{ text: "← Back", data: "menu:status" }]);
+
+	const effortLabel =
+		effortOptions.find((o) => o.value === currentEffort)?.name ?? (currentEffort || "default");
+
+	const md = [
+		"### Model & Thinking Effort",
+		"",
+		"| Setting | Active |",
+		"|:--------|:-------|",
+		`| **Model** | \`${escapeCell(modelLabel)}\` |`,
+		`| **Effort** | \`${escapeCell(effortLabel)}\` |`,
+		"",
+		"<footer>Changes apply immediately · ==persisted per chat==</footer>",
+		"",
+		renderButtonRows(rows),
+	].join("\n");
+	return { md };
+}
+
+async function buildModelQueryView(
+	deps: BotDeps,
+	chatId: number,
+	query: string,
+	threadId?: number,
+) {
+	const key = chatKey(chatId, threadId);
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const options = getModelOptions(cache);
+	modelOptionCache.set(
+		key,
+		options.map((o) => o.value),
+	);
+
+	const q = query.trim().toLowerCase();
+	const exact = options.filter((o) => o.value.toLowerCase() === q || o.label.toLowerCase() === q);
+	const tokens = q.split(/\s+/).filter(Boolean);
+	const matches =
+		exact.length === 1
+			? exact
+			: options.filter((o) => {
+					const labelLow = o.label.toLowerCase();
+					const valLow = o.value.toLowerCase();
+					return tokens.every((t) => labelLow.includes(t) || valLow.includes(t));
+				});
+
+	if (matches.length === 0) {
+		const md = [
+			"### ✗ Model Not Found",
+			"",
+			`<aside>⚠\uFE0E No model matched \`${escapeCell(query)}\`.<cite>${options.length} available</cite></aside>`,
+			"",
+			"<footer>Use ==/model== to browse all available models</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Browse Models", data: "menu:model", style: "primary" },
+					{ text: "← Back", data: "menu:status" },
+				],
+			]),
+		].join("\n");
+		return { md };
+	}
+
+	const { value: current } = resolveCurrentModelInfo(cache, session.record.modelId);
+	if (matches.length > 1) {
+		const rows: RichBtnSpec[][] = [];
+		for (let i = 0; i < matches.length; i += 2) {
+			rows.push(
+				matches.slice(i, i + 2).map((item) => {
+					const idx = options.findIndex((o) => o.value === item.value);
+					const active = item.value === current;
+					return {
+						text: active ? `✓ ${item.label}` : item.label,
+						data: modelCallbackData(item.value, idx),
+						...(active ? { style: "primary" as const } : {}),
+					};
+				}),
+			);
+		}
+		rows.push([
+			{ text: "All Models", data: "menu:model" },
+			{ text: "← Back", data: "menu:status" },
+		]);
+		const md = [
+			"### Multiple Models Matched",
+			"",
+			`<aside>Found **${matches.length}** models matching \`${escapeCell(query)}\`.<cite>Pick one below</cite></aside>`,
+			"",
+			"| Model | ID |",
+			"|:------|:---|",
+			...matches.map(
+				(m) =>
+					`| ${m.value === current ? `✓ **${escapeCell(m.label)}**` : escapeCell(m.label)} | \`${escapeCell(m.value)}\` |`,
+			),
+			"",
+			"<footer>Tap a model to switch · ==current effort preserved==</footer>",
+			"",
+			renderButtonRows(rows),
+		].join("\n");
+		return { md };
+	}
+
+	const match = matches[0]!;
+	const { requestedEffort, appliedEffort } = await applyModelSelection(deps, key, session, match.value);
+	const updatedCache = deps.acp.getSessionCache(session.sessionId);
+	const effortOptions = getEffortOptions(updatedCache);
+	const activeEffortVal =
+		updatedCache?.configOptions.find((o) => o.id === "thought_level")?.currentValue ??
+		appliedEffort ??
+		requestedEffort ??
+		"";
+	const activeEffortLabel =
+		effortOptions.find((o) => o.value === activeEffortVal)?.name ??
+		(activeEffortVal ? formatEffortDisplayName(activeEffortVal) : "default");
+	const modelWithEffort =
+		formatModelWithEffort(updatedCache, match.value) ?? `${match.label} ${activeEffortLabel}`;
+	const fallbackNote =
+		requestedEffort && appliedEffort && requestedEffort !== appliedEffort
+			? ` · requested ${sanitizeFooterText(formatEffortDisplayName(requestedEffort))} unavailable, applied ${sanitizeFooterText(activeEffortLabel)}`
+			: "";
+
+	const rows: RichBtnSpec[][] = [];
+	if (effortOptions.length > 0) {
+		rows.push(
+			effortOptions.map((opt) => {
+				const active = opt.value === activeEffortVal;
+				return {
+					text: active ? `✓ ${opt.name}` : opt.name,
+					data: `effort:set:${opt.value}`,
+					...(active ? { style: "primary" as const } : {}),
+				};
+			}),
+		);
+	}
+	rows.push([
+		{ text: "All Models", data: "menu:model" },
+		{ text: "← Back", data: "menu:status" },
+	]);
+
+	const md = [
+		"### ✓ Model Switched",
+		"",
+		`<aside>**${escapeCell(modelWithEffort)}**<cite>${escapeCell(match.label)} — ${escapeCell(activeEffortLabel)}</cite></aside>`,
+		"",
+		"| Setting | Active |",
+		"|:--------|:-------|",
+		`| **Model** | **${escapeCell(match.label)}** (\`${escapeCell(match.value)}\`) |`,
+		`| **Effort** | **${escapeCell(activeEffortLabel)}**${activeEffortVal ? ` (\`${escapeCell(activeEffortVal)}\`)` : ""} |`,
+		"",
+		`<footer>Persisted per chat${fallbackNote} · ==applies immediately==</footer>`,
+		"",
+		renderButtonRows(rows),
+	].join("\n");
+	return { md };
+}
+
+async function buildEffortView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const options = getEffortOptions(cache);
+	const { label: modelLabel } = resolveCurrentModelInfo(cache, session.record.modelId);
+	const current = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
+	const currentLabel = options.find((o) => o.value === current)?.name ?? formatEffortDisplayName(current);
+	const row: RichBtnSpec[] = options.map((opt) => ({
+		text: opt.value === current ? `✓ ${opt.name}` : opt.name,
+		data: `effort:set:${opt.value}`,
+		...(opt.value === current ? { style: "primary" as const } : {}),
+	}));
+	const md = [
+		"### Thinking Effort",
+		"",
+		"| Setting | Active |",
+		"|:--------|:-------|",
+		`| **Model** | \`${escapeCell(modelLabel)}\` |`,
+		`| **Effort** | **${escapeCell(currentLabel)}** (\`${escapeCell(current)}\`) |`,
+		"",
+		"<footer>Higher effort deepens reasoning · ==persisted per chat==</footer>",
+		"",
+		renderButtonRows([
+			...(row.length > 0 ? [row] : []),
+			[
+				{ text: "Model", data: "menu:model" },
+				{ text: "← Back", data: "menu:status" },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
+async function buildEffortSetView(
+	deps: BotDeps,
+	chatId: number,
+	requestedRaw: string,
+	threadId?: number,
+) {
+	const key = chatKey(chatId, threadId);
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const options = getEffortOptions(cache);
+	const { label: modelLabel } = resolveCurrentModelInfo(cache, session.record.modelId);
+	const current = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
+	const currentLabel = options.find((o) => o.value === current)?.name ?? formatEffortDisplayName(current);
+	const requestedLabel = formatEffortDisplayName(requestedRaw);
+
+	if (options.length === 0) {
+		const md = [
+			"### ✗ Effort Not Configurable",
+			"",
+			`<aside>⚠\uFE0E **${escapeCell(modelLabel)}** does not expose selectable thinking efforts.</aside>`,
+			"",
+			renderButtonRows([
+				[
+					{ text: "Switch Model", data: "menu:model", style: "primary" },
+					{ text: "← Back", data: "menu:status" },
+				],
+			]),
+		].join("\n");
+		return { md };
+	}
+
+	const q = requestedRaw.trim().toLowerCase();
+	const matched = options.find((o) => o.value.toLowerCase() === q || o.name.toLowerCase() === q);
+	if (!matched) {
+		const row: RichBtnSpec[] = options.map((opt) => ({
+			text: opt.value === current ? `✓ ${opt.name}` : opt.name,
+			data: `effort:set:${opt.value}`,
+			...(opt.value === current ? { style: "primary" as const } : {}),
+		}));
+		const md = [
+			"### ✗ Effort Not Available",
+			"",
+			`<aside>⚠\uFE0E **${escapeCell(modelLabel)}** does not have the **${escapeCell(requestedLabel)}** effort.<cite>Choose an available effort below</cite></aside>`,
+			"",
+			"| Setting | Value |",
+			"|:--------|:------|",
+			`| **Model** | \`${escapeCell(modelLabel)}\` |`,
+			`| **Current Effort** | **${escapeCell(currentLabel)}** (\`${escapeCell(current)}\`) |`,
+			`| **Available** | ${options.map((o) => `\`${escapeCell(o.name)}\``).join(" · ")} |`,
+			"",
+			"<footer>Tap an available effort for this model</footer>",
+			"",
+			renderButtonRows([
+				row,
+				[
+					{ text: "Switch Model", data: "menu:model" },
+					{ text: "← Back", data: "menu:status" },
+				],
+			]),
+		].join("\n");
+		return { md };
+	}
+
+	await deps.acp.setConfigOption(session.sessionId, "thought_level", matched.value);
+	deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: matched.value });
+	const updatedCache = deps.acp.getSessionCache(session.sessionId);
+	const activeLabel =
+		updatedCache?.configOptions
+			.find((o) => o.id === "thought_level")
+			?.options.find((o) => o.value === matched.value)?.name ?? matched.name;
+	const row: RichBtnSpec[] = options.map((opt) => ({
+		text: opt.value === matched.value ? `✓ ${opt.name}` : opt.name,
+		data: `effort:set:${opt.value}`,
+		...(opt.value === matched.value ? { style: "primary" as const } : {}),
+	}));
+	const md = [
+		"### ✓ Thinking Effort Updated",
+		"",
+		`<aside>**${escapeCell(modelLabel)} — ${escapeCell(activeLabel)}**<cite>Applied & persisted</cite></aside>`,
+		"",
+		"| Setting | Active |",
+		"|:--------|:-------|",
+		`| **Model** | \`${escapeCell(modelLabel)}\` |`,
+		`| **Effort** | **${escapeCell(activeLabel)}** (\`${escapeCell(matched.value)}\`) |`,
+		"",
+		"<footer>Higher effort deepens reasoning · ==persisted per chat==</footer>",
+		"",
+		renderButtonRows([
+			row,
+			[
+				{ text: "Model", data: "menu:model" },
+				{ text: "← Back", data: "menu:status" },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
+async function buildModeView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const modes = cache?.modes?.availableModes ?? [
+		{ id: "default", name: "Default", description: "Ask before edits and commands." },
+		{ id: "accept-edits", name: "Accept edits", description: "Auto-approve workspace edits." },
+		{ id: "auto", name: "Auto", description: "Auto-approve edits and safe commands." },
+		{ id: "plan", name: "Plan", description: "Plan before executing." },
+	];
+	const current = cache?.modes?.currentModeId ?? "default";
+	const rows: RichBtnSpec[][] = [];
+	for (let i = 0; i < modes.length; i += 2) {
+		rows.push(
+			modes.slice(i, i + 2).map((m) => ({
+				text: m.id === current ? `✓ ${m.name}` : m.name,
+				data: `mode:set:${m.id}`,
+				...(m.id === current ? { style: "primary" as const } : {}),
+			})),
+		);
+	}
+	rows.push([{ text: "← Back", data: "menu:status" }]);
+
+	const table = [
+		"| Mode | Behavior |",
+		"|:-----|:---------|",
+		...modes.map((m) => `| **${escapeCell(m.name)}** (\`${m.id}\`) | ${escapeCell(m.description ?? "")} |`),
+	].join("\n");
+	const md = [
+		"### Agent Execution Mode",
+		"",
+		`**Active:** \`${escapeCell(current)}\``,
+		"",
+		table,
+		"",
+		"<footer>Controls workspace edit and command approvals</footer>",
+		"",
+		renderButtonRows(rows),
+	].join("\n");
+	return { md };
+}
+
+async function buildUsageView(deps: BotDeps, chatId: number, threadId?: number) {
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+	const cache = rec.sessionId ? deps.acp.getSessionCache(rec.sessionId) : undefined;
+	const modelLabel = formatModelWithEffort(cache, rec.modelId) ?? "default";
+	const hasLiveUsage = Boolean(cache?.usage);
+	const ctxUsage = hasLiveUsage ? resolveContextUsage(cache?.usage) : undefined;
+	const bar = ctxUsage
+		? renderProgressBar(ctxUsage.limit > 0 ? Math.min(1, ctxUsage.used / ctxUsage.limit) : 0, 10)
+		: "";
+	const ctxRow = ctxUsage
+		? `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`
+		: rec.sessionId
+			? "_syncs after next turn_"
+			: `_0/${formatTokenCount(CODEX_DEFAULT_CONTEXT_LIMIT)} (new session)_`;
+
+	const rows = [
+		`| **Session** | ${rec.sessionId ? `\`${escapeCell(rec.sessionId.slice(0, 8))}\`` : "_none_"} |`,
+		`| **Model** | \`${escapeCell(modelLabel)}\` |`,
+		`| **Context** | ${ctxRow} |`,
+		`| **ACP** | ${deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby"} |`,
+	];
+
+	const buttons = renderButtonRows([
+		[
+			{ text: "Refresh", data: "menu:usage", style: "primary" },
+			{ text: "Model", data: "menu:model" },
+			{ text: "Env", data: "menu:env" },
+			{ text: "← Back", data: "menu:status" },
+		],
+	]);
+
+	const md = [
+		"## Context & Usage",
+		"",
+		"<aside>ℹ\uFE0E Live token/context usage comes from Codex ACP session updates. Account billing quotas are managed in OpenAI/ChatGPT settings.</aside>",
+		"",
+		["| Metric | Value |", "|:-------|:------|", ...rows].join("\n"),
+		"",
+		"<footer>Codex ACP · ==live session context==</footer>",
+		"",
+		buttons,
+	].join("\n");
+	return { md };
+}
+
+async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number) {
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+	const cache = rec.sessionId ? deps.acp.getSessionCache(rec.sessionId) : undefined;
+	const envInfo = await fetchCodexEnvironment({
+		codexHome: deps.config.codexHome,
+	});
+
+	const runtimeRows = [
+		...(cache?.tierName ? [["Tier", `**${escapeCell(cache.tierName)}**`] as [string, string]] : []),
+		["Agent", deps.acp.agentInfo ? `\`${escapeCell(deps.acp.agentInfo.name)}\` ${deps.acp.agentInfo.version ?? ""}`.trim() : "_standby_"],
+		["ACP", deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby"],
+		["Codex Home", `\`${escapeCell(envInfo.codexHome)}\``],
+		["Config", envInfo.configFound ? `\`${escapeCell(envInfo.configPath)}\`` : "_not found_"],
+		["Workspace", `\`${escapeCell(rec.cwd)}\``],
+		["Permissions", deps.config.acpSkipPermissions ? "skip-permissions" : "interactive"],
+		["Sandbox", deps.config.acpSandbox ? "✓ enabled" : "✗ disabled"],
+		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(deps.config.acpProxyUrl)}\`` : "direct"],
+	];
+	const runtimeTable = [
+		"| Setting | Value |",
+		"|:--------|:------|",
+		...runtimeRows.map(([k, v]) => `| **${k}** | ${v} |`),
+	].join("\n");
+
+	const mcpRows = [
+		`| **telegram** *(built-in)* | \`http\` | ✓ active (127.0.0.1:${deps.mcpBridge.port}) |`,
+		...envInfo.mcpServers.map(
+			(m) => `| \`${escapeCell(m.name)}\` | \`${escapeCell(m.type)}\` | ${m.status === "enabled" ? "✓ enabled" : "✗ disabled"} |`,
+		),
+	];
+	const mcpTable = [
+		"| Server | Type | Status |",
+		"|:-------|:-----|:-------|",
+		...mcpRows,
+	].join("\n");
+
+	const buttons = renderButtonRows([
+		[
+			{ text: "Refresh", data: "menu:env", style: "primary" },
+			{ text: "Commands", data: "menu:commands" },
+			{ text: "Usage", data: "menu:usage" },
+			{ text: "← Back", data: "menu:status" },
+		],
+	]);
+
+	const md = [
+		"## Codex Environment",
+		"",
+		runtimeTable,
+		"",
+		"### MCP Servers",
+		mcpTable,
+		"",
+		`<footer>Runtime environment · ==${envInfo.mcpServers.length + 1} MCP servers==</footer>`,
+		"",
+		buttons,
+	].join("\n");
+	return { md };
+}
+
+async function buildCommandsView(deps: BotDeps, chatId: number, threadId: number | undefined, page: number) {
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const cache = deps.acp.getSessionCache(session.sessionId);
+	const cmds = cache?.availableCommands ?? [];
+	if (cmds.length === 0) {
+		return {
+			md: [
+				"### Codex Commands & Skills",
+				"",
+				"<aside>ℹ\uFE0E No Codex slash commands advertised yet.</aside>",
+				"",
+				renderButtonRows([[{ text: "← Back", data: "menu:status" }]]),
+			].join("\n"),
+		};
+	}
+	const totalPages = Math.max(1, Math.ceil(cmds.length / COMMANDS_PER_PAGE));
+	const safePage = Math.max(0, Math.min(page, totalPages - 1));
+	const slice = cmds.slice(safePage * COMMANDS_PER_PAGE, (safePage + 1) * COMMANDS_PER_PAGE);
+
+	const rows = slice.map((c) => {
+		const desc = escapeCell(c.description || "-").slice(0, 96);
+		return `| \`/${escapeCell(c.name)}\` | ${desc} |`;
+	});
+	const navRow: RichBtnSpec[] = [];
+	if (safePage > 0) navRow.push({ text: "‹ Prev", data: `cmds:page:${safePage - 1}` });
+	navRow.push({ text: "← Back", data: "menu:status" });
+	if (safePage < totalPages - 1) navRow.push({ text: "Next ›", data: `cmds:page:${safePage + 1}` });
+
+	const md = [
+		`### Codex Commands & Skills (${safePage + 1}/${totalPages} · ${cmds.length} total)`,
+		"",
+		"| Command | Description |",
+		"|:--------|:------------|",
+		...rows,
+		"",
+		"<footer>Send any ==/command== directly in chat to run in Codex</footer>",
+		"",
+		renderButtonRows([navRow]),
+	].join("\n");
+	return { md };
+}
+
+async function buildSessionsView(
+	deps: BotDeps,
+	chatId: number,
+	threadId: number | undefined,
+	page: number,
+	filterQuery?: string,
+	reuseCache = false,
+) {
+	const key = chatKey(chatId, threadId);
+	const existing = sessionPageCache.get(key);
+	const needle = filterQuery?.trim().toLowerCase() ?? "";
+	const canReuse =
+		reuseCache &&
+		existing !== undefined &&
+		(existing.filterQuery?.trim().toLowerCase() ?? "") === needle &&
+		Date.now() - existing.cachedAt < SESSION_PAGE_CACHE_TTL_MS;
+
+	let sessions: readonly AcpSessionSummary[];
+	let epoch: number;
+	if (canReuse) {
+		sessions = existing.sessions;
+		epoch = existing.epoch;
+	} else {
+		const allSessions = await deps.acp.listSessions();
+		sessions = needle
+			? allSessions.filter(
+					(s) =>
+						s.sessionId.toLowerCase().includes(needle) ||
+						(s.title ?? "").toLowerCase().includes(needle) ||
+						s.cwd.toLowerCase().includes(needle),
+				)
+			: allSessions;
+		epoch = ++sessionCacheEpoch;
+		sessionPageCache.set(key, { sessions, filterQuery, epoch, cachedAt: Date.now() });
+	}
+
+	const totalPages = Math.max(1, Math.ceil(sessions.length / SESSIONS_PER_PAGE));
+	const safePage = Math.max(0, Math.min(page, totalPages - 1));
+	const start = safePage * SESSIONS_PER_PAGE;
+	const slice = sessions.slice(start, start + SESSIONS_PER_PAGE);
+
+	const currentSid = deps.store.getChatSession(key)?.sessionId;
+	const tableRows = slice.map((s, idx) => {
+		const globalIdx = start + idx;
+		const mark = s.sessionId === currentSid ? "✓ " : "";
+		const title = escapeCell(s.title?.trim() || "Untitled").slice(0, 32);
+		const updated = formatIsoTimestampTag(s.updatedAt);
+		const workspace = escapeCell(s.cwd || "-");
+		return `| ${globalIdx + 1} | ${mark}**${title}** | ${updated} | \`${workspace}\` | \`${s.sessionId.slice(0, 8)}\` |`;
+	});
+
+	const rows: RichBtnSpec[][] = [];
+	for (let i = 0; i < slice.length; i += 2) {
+		const pair = slice.slice(i, i + 2);
+		rows.push(
+			pair.map((s, j) => {
+				const globalIdx = start + i + j;
+				const label = (s.title?.trim() || "Untitled").slice(0, 20);
+				const directData = `sess:resume:${s.sessionId}`;
+				const data =
+					Buffer.byteLength(directData, "utf8") <= 64
+						? directData
+						: `sess:rtok:${globalIdx}:${epoch}`;
+				return {
+					text: `${globalIdx + 1}. ${label}`,
+					data,
+					...(s.sessionId === currentSid ? { style: "primary" as const } : {}),
+				};
+			}),
+		);
+	}
+
+	const navRow: RichBtnSpec[] = [];
+	if (safePage > 0) navRow.push({ text: "‹ Prev", data: `sess:page:${safePage - 1}` });
+	navRow.push({ text: "New Session", data: "sess:new", style: "success" });
+	if (safePage < totalPages - 1) navRow.push({ text: "Next ›", data: `sess:page:${safePage + 1}` });
+	rows.push(navRow);
+	rows.push([
+		...(currentSid ? [{ text: "Fork Current", data: "sess:fork" }] : []),
+		{ text: "Refresh", data: "menu:sessions" },
+		{ text: "← Back", data: "menu:status" },
+	]);
+
+	const body =
+		sessions.length === 0
+			? needle
+				? `_No saved sessions matching \`${escapeCell(needle)}\`._`
+				: "_No saved Codex sessions found._"
+			: [
+					"| # | Title | Updated | Workspace | ID |",
+					"|--:|:------|:--------|:----------|:---|",
+					...tableRows,
+				].join("\n");
+
+	const filterLabel = needle ? ` · filter \`${escapeCell(needle)}\`` : "";
+	const md = [
+		`### Saved Sessions (${safePage + 1}/${totalPages} · ${sessions.length} total${filterLabel})`,
+		"",
+		body,
+		"",
+		"<footer>Shared with Codex CLI · Tip: ==/sessions query==</footer>",
+		"",
+		renderButtonRows(rows),
+	].join("\n");
+	return { md };
+}
+
+/** Handle `/status` immediately without blocking behind an active turn. */
+export async function handleStatusCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const dash = await buildDashboardView(deps, chatId, getThreadId(ctx), undefined, ctx.from?.id);
+	await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+}
+
+/** Handle `/usage` immediately without blocking behind an active turn. */
+export async function handleUsageCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	try {
+		const view = await buildUsageView(deps, chatId, getThreadId(ctx));
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	} catch (err) {
+		await dispatchRichReply(
+			ctx,
+			`### ✗ Usage Lookup Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+			{
+				noCollapse: true,
+				replyToCaller: true,
+			},
+		);
+	}
+}
+
+const STEER_USAGE_MD = [
+	"### Steer Active Turn",
+	"",
+	"Usage: `/steer <new instruction>` (or `/s <new instruction>`)",
+	"",
+	"<aside>Redirects a running turn in the same session without manually clicking Stop first. If nothing is running, runs immediately.<cite>codexbot</cite></aside>",
+].join("\n");
+
+const STEER_NOTICE_MD = "<aside>Steering active turn…<cite>codexbot</cite></aside>";
+
+function hasDirectMessageMedia(msg: Message): boolean {
+	return Boolean(
+		msg.photo?.length ||
+			msg.document ||
+			msg.audio ||
+			msg.voice ||
+			msg.video ||
+			msg.video_note ||
+			msg.animation ||
+			msg.sticker,
+	);
+}
+
+function getSteerInstruction(ctx: Context): { hasInput: boolean; overrideText: string } {
+	const msg = ctx.message;
+	if (!msg) return { hasInput: false, overrideText: "" };
+	const raw = (msg.text ?? msg.caption ?? "").trim();
+	const spaceIdx = raw.search(/\s/);
+	const instruction = spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+	if (instruction) {
+		return { hasInput: true, overrideText: instruction };
+	}
+	if (hasDirectMessageMedia(msg)) {
+		return { hasInput: true, overrideText: "" };
+	}
+	const reply = msg.reply_to_message;
+	const threadId = getThreadId(ctx);
+	const isForumTopicRoot = Boolean(
+		reply &&
+			(("forum_topic_created" in reply && reply.forum_topic_created) ||
+				(threadId !== undefined && reply.message_id === threadId)),
+	);
+	if (reply && !isForumTopicRoot && (reply.text || reply.caption || hasDirectMessageMedia(reply))) {
+		return { hasInput: true, overrideText: "" };
+	}
+	return { hasInput: false, overrideText: "" };
+}
+
+/** Handle `/steer <instruction>` (`/s`) immediately outside sequentialize. */
+export async function handleSteerCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const { hasInput, overrideText } = getSteerInstruction(ctx);
+	if (!hasInput) {
+		await dispatchRichReply(ctx, STEER_USAGE_MD, {
+			noCollapse: true,
+			replyToCaller: true,
+		});
+		return;
+	}
+
+	const threadId = getThreadId(ctx);
+	const userId = ctx.from?.id;
+	const key = chatKey(chatId, threadId);
+	const active = getActiveTurn(chatId, userId);
+	const aborted = abortActiveTurn(chatId, "user_steer", userId);
+	if (aborted || active) {
+		const rec = deps.store.getChatSession(key);
+		if (rec?.sessionId) {
+			deps.acp.cancel(rec.sessionId);
+			deps.permissions.cancelForSession(rec.sessionId);
+		}
+		await dispatchRichReply(ctx, STEER_NOTICE_MD, {
+			noCollapse: true,
+			replyToCaller: true,
+		}).catch(() => {});
+	}
+
+	await runTurn(ctx, deps, { overrideText });
+}
+
+/** Handle `/stop` cancellation immediately outside sequentialize. */
+export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const threadId = getThreadId(ctx);
+	const userId = ctx.from?.id;
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getChatSession(key);
+
+	const active = getActiveTurn(chatId, userId);
+	const aborted = abortActiveTurn(chatId, "user_stop", userId);
+	if (rec?.sessionId) {
+		deps.acp.cancel(rec.sessionId);
+		deps.permissions.cancelForSession(rec.sessionId);
+	}
+	await cleanupTurnArtifacts(ctx.api as never, chatId, userId);
+
+	if (!aborted && !active) {
+		await dispatchRichReply(ctx, "<aside>ℹ\uFE0E Nothing is currently running.</aside>", {
+			noCollapse: true,
+			replyToCaller: true,
+		});
+	}
+}
+
+function buildStartView(): { md: string } {
+	const md = [
+		"## Codex ACP",
+		"",
+		"<aside>Telegram bridge for OpenAI Codex with live draft streaming, native Rich Messages, and interactive approvals.</aside>",
+		"",
+		"<details open><summary>Commands & Capabilities</summary>",
+		"",
+		"- `/status` — live session, model, effort & context usage",
+		"- `/compact` — compact active session context",
+		"- `/usage` — live session token & context usage",
+		"- `/new [cwd]` — new session (optional directory)",
+		"- `/sessions [page|query]` — browse, search & resume sessions",
+		"- `/resume <id-prefix>` · `/fork` — resume or fork session",
+		"- `/model` · `/effort` · `/mode` — switch model, thinking, mode",
+		"- `/cwd [path]` (`cd`) · `/add_dir <path>` · `/dirs [clear]` — workspace dirs",
+		"- `/ls [subpath]` · `/send <path> [caption]` — browse & send local files",
+		"- `/env` · `/commands` — MCP servers & Codex slash commands",
+		"- `/steer <msg>` (`/s`) — redirect active turn immediately",
+		"- `/stop` — cancel active turn",
+		"- Send photos, voice, audio, video, docs, or albums directly; any other `/slash` forwards to Codex.",
+		"",
+		"</details>",
+		"",
+		"<footer>Send any prompt or file · ==/status== for live dashboard</footer>",
+		"",
+		renderButtonRows([
+			[
+				{ text: "Status", data: "menu:status", style: "primary" },
+				{ text: "Usage", data: "menu:usage" },
+				{ text: "Sessions", data: "menu:sessions" },
+			],
+			[
+				{ text: "Model", data: "menu:model" },
+				{ text: "New Session", data: "sess:new", style: "success" },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
+/** Run Codex `/compact` with a native thinking indicator and report context change. */
+export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const threadId = getThreadId(ctx);
+	const userId = ctx.from?.id;
+
+	if (getActiveTurn(chatId, userId)) {
+		await dispatchRichReply(
+			ctx,
+			"<aside>⚠\uFE0E A turn is currently running. Wait for it to finish or send /stop first.</aside>",
+			{
+				noCollapse: true,
+				replyToCaller: true,
+			},
+		);
+		return;
+	}
+
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const beforeRaw = deps.acp.getSessionCache(session.sessionId)?.usage;
+	const beforeCtx = beforeRaw ? resolveContextUsage(beforeRaw) : undefined;
+
+	const isPrivate = ctx.chat?.type === "private";
+	const draftId = isPrivate ? (Date.now() & 0x7fffffff) || 1 : 0;
+	let compactDraftSent = false;
+	let statusMsgId: number | undefined;
+	if (isPrivate) {
+		const raw = (
+			ctx.api as unknown as {
+				raw?: { sendRichMessageDraft?: (p: Record<string, unknown>) => Promise<unknown> };
+			}
+		).raw;
+		if (typeof raw?.sendRichMessageDraft === "function") {
+			try {
+				await raw.sendRichMessageDraft({
+					chat_id: chatId,
+					draft_id: draftId,
+					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+					rich_message: { markdown: "<tg-thinking>Compacting session context…</tg-thinking>" },
+					can_stop: false,
+					keep_on_stop: false,
+				});
+				compactDraftSent = true;
+			} catch {
+				// Fall back to regular rich status card below.
+			}
+		}
+	}
+	if (!compactDraftSent) {
+		const sent = await sendRichMessage(
+			ctx.api,
+			chatId,
+			"<aside>Compacting session context…<cite>codexbot</cite></aside>",
+			{
+				threadId,
+				noCollapse: true,
+			},
+		).catch(() => undefined);
+		statusMsgId = sent?.message_id;
+	}
+
+	let latestUsage = beforeRaw;
+	let replyText = "";
+	const unsubscribe = deps.acp.onSessionUpdate(session.sessionId, (update) => {
+		if (update.sessionUpdate === "usage_update") {
+			latestUsage = { used: update.used, size: update.size };
+		} else if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && update.content.text) {
+			replyText += update.content.text;
+		}
+	});
+
+	let promptUsageTotal = 0;
+	try {
+		const res = await deps.acp.prompt(session.sessionId, [{ type: "text", text: "/compact" }]);
+		promptUsageTotal = res.usage?.totalTokens ?? 0;
+	} catch (err) {
+		if (statusMsgId) {
+			await ctx.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+		}
+		await dispatchRichReply(
+			ctx,
+			`### ✗ Compact Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+			{
+				noCollapse: true,
+				replyToCaller: true,
+				...(compactDraftSent ? { other: { draft_id: draftId } } : {}),
+			},
+		);
+		return;
+	} finally {
+		unsubscribe();
+		if (statusMsgId) {
+			await ctx.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+		}
+	}
+
+	const afterRaw = deps.acp.getSessionCache(session.sessionId)?.usage ?? latestUsage;
+	const afterCtx = afterRaw ? resolveContextUsage(afterRaw) : undefined;
+	const cleanReply = replyText.trim();
+	const meaningfulReply =
+		cleanReply && !/command produced no output|no output/i.test(cleanReply) ? cleanReply : "";
+
+	const shrunk = Boolean(beforeCtx && afterCtx && afterCtx.used < beforeCtx.used);
+	const rows: string[] = [];
+	if (beforeCtx) rows.push(`| **Before** | ${beforeCtx.ratioText} (${beforeCtx.pctText}) |`);
+	let takeawayAside = "";
+	if (shrunk && beforeCtx && afterCtx) {
+		const saved = beforeCtx.used - afterCtx.used;
+		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
+		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
+		takeawayAside = `<aside>✓ Freed **${formatTokenCount(saved)}** tokens — context now at ${afterCtx.pctText}.</aside>`;
+	} else if (beforeCtx) {
+		rows.push("| **After** | _syncs on next turn_ |");
+		takeawayAside =
+			"<aside>ℹ\uFE0E Post-compaction context size updates automatically on the next turn.</aside>";
+	} else if (afterCtx) {
+		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
+	} else if (promptUsageTotal > 0) {
+		rows.push(`| **Reported** | ${formatTokenCount(promptUsageTotal)} tok |`);
+	}
+
+	const body =
+		rows.length > 0
+			? ["| Metric | Value |", "|:-------|:------|", ...rows].join("\n")
+			: "_Context compaction completed. Live context count will sync on the next turn._";
+
+	const md = [
+		"### ✓ Context Compacted",
+		...(takeawayAside ? ["", takeawayAside] : []),
+		"",
+		body,
+		...(meaningfulReply ? ["", meaningfulReply] : []),
+		"",
+		`<footer>Session ==${sanitizeFooterText(session.sessionId.slice(0, 8))}== · Context compacted</footer>`,
+		"",
+		renderButtonRows([
+			[
+				{ text: "Status", data: "menu:status", style: "primary" },
+				{ text: "Usage", data: "menu:usage" },
+			],
+		]),
+	].join("\n");
+
+	await dispatchRichReply(ctx, md, {
+		noCollapse: true,
+		...(compactDraftSent ? { other: { draft_id: draftId } } : {}),
+	});
+}
+
+/** Register all bot commands, inline menu callbacks, and Codex slash pass-through. */
+export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
+	bot.command(["start", "help"], async (ctx) => {
+		const view = buildStartView();
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("compact", async (ctx) => {
+		await handleCompactCommand(ctx, deps);
+	});
+
+	bot.command("status", async (ctx) => {
+		await handleStatusCommand(ctx, deps);
+	});
+
+	bot.command("usage", async (ctx) => {
+		await handleUsageCommand(ctx, deps);
+	});
+
+	bot.command("env", async (ctx) => {
+		const view = await buildEnvView(deps, ctx.chat.id, getThreadId(ctx));
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("new", async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const key = chatKey(chatId, threadId);
+		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		const arg = getCommandArgs(ctx);
+		let nextCwd = rec.cwd;
+		if (arg) {
+			const resolved = await resolveExistingDirectory(arg, rec.cwd);
+			if (!resolved) {
+				await dispatchRichReply(
+					ctx,
+					`<aside>⚠\uFE0E Invalid directory: \`${escapeCell(arg)}\`</aside>`,
+					{ noCollapse: true, replyToCaller: true },
+				);
+				return;
+			}
+			nextCwd = resolved;
+		}
+		if (rec.sessionId) {
+			await deps.acp.closeSession(rec.sessionId).catch(() => {});
+		}
+		const handle = await startFreshChatSession({
+			deps,
+			chatId,
+			threadId,
+			cwd: nextCwd,
+			additionalDirs: rec.additionalDirs,
+		});
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ New Session Started",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Session** | \`${escapeCell(handle.sessionId)}\` |`,
+			`| **Workspace** | \`${escapeCell(nextCwd)}\` |`,
+			"",
+			"<footer>Persisted model and effort applied · ready for prompts</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+					{ text: "Sessions", data: "menu:sessions" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
+	});
+
+	bot.command(["cwd", "cd"], async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const key = chatKey(chatId, threadId);
+		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		const arg = getCommandArgs(ctx);
+		if (!arg) {
+			const md = [
+				"### Workspace",
+				"",
+				"| Field | Value |",
+				"|:------|:------|",
+				`| **Primary** | \`${escapeCell(rec.cwd)}\` |`,
+				...(rec.additionalDirs.length > 0
+					? [`| **Extra dirs** | ${rec.additionalDirs.map((d) => `\`${escapeCell(d)}\``).join(", ")} |`]
+					: []),
+				"",
+				"<footer>Use ==/cwd path== to switch workspace</footer>",
+				"",
+				renderButtonRows([[{ text: "Status", data: "menu:status", style: "primary" }]]),
+			].join("\n");
+			await dispatchRichReply(ctx, md, { noCollapse: true });
+			return;
+		}
+		const resolved = await resolveExistingDirectory(arg, rec.cwd);
+		if (!resolved) {
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E Directory does not exist: \`${escapeCell(arg)}\`</aside>`,
+				{ noCollapse: true, replyToCaller: true },
+			);
+			return;
+		}
+		if (rec.sessionId) {
+			await deps.acp.closeSession(rec.sessionId).catch(() => {});
+		}
+		deps.store.setCwd(key, resolved);
+		const handle = await startFreshChatSession({
+			deps,
+			chatId,
+			threadId,
+			cwd: resolved,
+			additionalDirs: rec.additionalDirs,
+		});
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ Workspace Updated",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Workspace** | \`${escapeCell(resolved)}\` |`,
+			`| **Session** | \`${escapeCell(handle.sessionId.slice(0, 8))}\` |`,
+			"",
+			"<footer>Fresh session started in updated workspace</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
+	});
+
+	bot.command("add_dir", async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const key = chatKey(chatId, threadId);
+		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		const arg = getCommandArgs(ctx);
+		if (!arg) {
+			await dispatchRichReply(ctx, "Usage: `/add_dir <path>`", { noCollapse: true });
+			return;
+		}
+		const resolved = await resolveExistingDirectory(arg, rec.cwd);
+		if (!resolved) {
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E Directory does not exist: \`${escapeCell(arg)}\`</aside>`,
+				{ noCollapse: true, replyToCaller: true },
+			);
+			return;
+		}
+		const dirs = deps.store.addAdditionalDir(key, deps.config.defaultCwd, resolved);
+		await dispatchRichReply(
+			ctx,
+			`### ✓ Directory Added\n\nAdded \`${escapeCell(resolved)}\`. Extra directories (${dirs.length}) apply on next \`/new\`:\n${dirs.map((d) => `- \`${escapeCell(d)}\``).join("\n")}`,
+			{ noCollapse: true },
+		);
+	});
+
+	bot.command("dirs", async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const key = chatKey(chatId, threadId);
+		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		if (getCommandArgs(ctx).toLowerCase() === "clear") {
+			deps.store.clearAdditionalDirs(key);
+			await dispatchRichReply(ctx, "<aside>✓ Cleared extra workspace directories.</aside>", {
+				noCollapse: true,
+			});
+			return;
+		}
+		const list = rec.additionalDirs.length
+			? rec.additionalDirs.map((d) => `- \`${escapeCell(d)}\``).join("\n")
+			: "_None_";
+		await dispatchRichReply(
+			ctx,
+			`### Workspace Directories\n- **Primary:** \`${escapeCell(rec.cwd)}\`\n\n**Additional:**\n${list}`,
+			{ noCollapse: true },
+		);
+	});
+
+	bot.command("fork", async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const key = chatKey(chatId, threadId);
+		const current = await ensureChatSession(deps, chatId, threadId);
+		const forked = await deps.acp.forkSession({
+			sessionId: current.sessionId,
+			cwd: current.cwd,
+		});
+		deps.store.updateSettings(key, deps.config.defaultCwd, {
+			sessionId: forked.sessionId,
+			title: current.record.title ? `${current.record.title} (fork)` : null,
+		});
+		const updatedRec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		await applyPersistedSettings(deps.acp, forked.sessionId, updatedRec);
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ Session Forked",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **From** | \`${escapeCell(current.sessionId.slice(0, 8))}\` |`,
+			`| **New** | \`${escapeCell(forked.sessionId.slice(0, 8))}\` |`,
+			`| **Workspace** | \`${escapeCell(current.cwd)}\` |`,
+			"",
+			"<footer>Persisted model and effort carried over</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Sessions", data: "menu:sessions" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
+	});
+
+	bot.command("ls", async (ctx) => {
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const rec = deps.store.getOrCreateChatSession(chatKey(chatId, threadId), deps.config.defaultCwd);
+		const arg = getCommandArgs(ctx);
+		const targetDir = await resolveAllowedDirectory(arg, rec.cwd, [rec.cwd, ...rec.additionalDirs]);
+		if (!targetDir) {
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E Invalid or out-of-workspace directory: \`${escapeCell(arg || ".")}\`</aside>`,
+				{ noCollapse: true, replyToCaller: true },
+			);
+			return;
+		}
+		const entries = (await readdir(targetDir, { withFileTypes: true })).sort((a, b) => {
+			if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+			return a.name.localeCompare(b.name);
+		});
+		const maxShown = 50;
+		const shown = entries.slice(0, maxShown);
+		const rows = await Promise.all(
+			shown.map(async (entry) => {
+				if (entry.isDirectory()) {
+					return `| ▸ \`${escapeCell(entry.name)}/\` | dir |`;
+				}
+				let sizeText = "-";
+				try {
+					sizeText = formatBytesHuman((await stat(join(targetDir, entry.name))).size);
+				} catch {}
+				return `| · \`${escapeCell(entry.name)}\` | ${sizeText} |`;
+			}),
+		);
+		const rel = relative(rec.cwd, targetDir);
+		const headerPath = rel && !rel.startsWith("..") ? rel : targetDir;
+		const table =
+			rows.length > 0
+				? ["| Name | Size |", "|:-----|-----:|", ...rows].join("\n")
+				: "_Empty directory._";
+		const overflowNote =
+			entries.length > maxShown
+				? `\n\n<footer>Showing ${maxShown} of ${entries.length} entries · Tip: ==/send path==</footer>`
+				: `\n\n<footer>${entries.length} entries · Tip: ==/send path==</footer>`;
+		await dispatchRichReply(
+			ctx,
+			`### Files: \`${escapeCell(headerPath || ".")}\`\n\n${table}${overflowNote}`,
+			{ noCollapse: true },
+		);
+	});
+
+	bot.command("sessions", async (ctx) => {
+		const rawArg = getCommandArgs(ctx).trim();
+		const isNumeric = /^\d+$/.test(rawArg);
+		const pageArg = isNumeric ? Number.parseInt(rawArg, 10) : 1;
+		const page = Number.isInteger(pageArg) && pageArg > 0 ? pageArg - 1 : 0;
+		const filterQuery = isNumeric || !rawArg ? undefined : rawArg;
+		const view = await buildSessionsView(deps, ctx.chat.id, getThreadId(ctx), page, filterQuery);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("resume", async (ctx) => {
+		const prefix = getCommandArgs(ctx).trim();
+		if (!prefix) {
+			await dispatchRichReply(ctx, "Usage: `/resume <session-id-prefix>` or `/sessions`", {
+				noCollapse: true,
+			});
+			return;
+		}
+		const sessions = await deps.acp.listSessions();
+		const match = sessions.find((s) => s.sessionId.startsWith(prefix));
+		if (!match) {
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E No session found starting with \`${escapeCell(prefix)}\`.</aside>`,
+				{ noCollapse: true },
+			);
+			return;
+		}
+		const threadId = getThreadId(ctx);
+		await resumeChatSession({
+			deps,
+			chatId: ctx.chat.id,
+			threadId,
+			sessionId: match.sessionId,
+			cwd: match.cwd,
+			title: match.title ?? null,
+		});
+		const md = [
+			"### ✓ Session Resumed",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Session** | \`${escapeCell(match.sessionId)}\` |`,
+			`| **Title** | ${escapeCell(match.title ?? "Untitled")} |`,
+			`| **Workspace** | \`${escapeCell(match.cwd)}\` |`,
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
+	});
+
+	bot.command("send", async (ctx) => {
+		const raw = getCommandArgs(ctx);
+		if (!raw) {
+			await dispatchRichReply(ctx, "Usage: `/send <path> [caption]`", { noCollapse: true });
+			return;
+		}
+		const match = raw.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+([\s\S]+))?$/);
+		const filePath = match?.[1] ?? match?.[2] ?? match?.[3] ?? raw;
+		const caption = match?.[4]?.trim();
+		const chatId = ctx.chat.id;
+		const threadId = getThreadId(ctx);
+		const rec = deps.store.getOrCreateChatSession(chatKey(chatId, threadId), deps.config.defaultCwd);
+		try {
+			await sendLocalFileToTelegram(ctx.api, {
+				chatId,
+				threadId,
+				replyMsgId: ctx.message?.message_id,
+				cwd: rec.cwd,
+				path: filePath,
+				caption,
+				apiRoot: deps.config.telegramApiRoot,
+			});
+		} catch (err) {
+			await dispatchRichReply(
+				ctx,
+				`### ✗ Send Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+				{
+					noCollapse: true,
+					replyToCaller: true,
+				},
+			);
+		}
+	});
+
+	bot.command("model", async (ctx) => {
+		const arg = getCommandArgs(ctx);
+		const threadId = getThreadId(ctx);
+		const view = arg
+			? await buildModelQueryView(deps, ctx.chat.id, arg, threadId)
+			: await buildModelView(deps, ctx.chat.id, threadId);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("effort", async (ctx) => {
+		const arg = getCommandArgs(ctx);
+		const threadId = getThreadId(ctx);
+		const view = arg
+			? await buildEffortSetView(deps, ctx.chat.id, arg, threadId)
+			: await buildEffortView(deps, ctx.chat.id, threadId);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("mode", async (ctx) => {
+		const view = await buildModeView(deps, ctx.chat.id, getThreadId(ctx));
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("commands", async (ctx) => {
+		const pageArg = Number.parseInt(getCommandArgs(ctx), 10);
+		const page = Number.isInteger(pageArg) && pageArg > 0 ? pageArg - 1 : 0;
+		const view = await buildCommandsView(deps, ctx.chat.id, getThreadId(ctx), page);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.on("callback_query:data", async (ctx) => {
+		const data = ctx.callbackQuery.data;
+		const chatId = ctx.chat?.id ?? ctx.callbackQuery.message?.chat.id;
+		const msgId = ctx.callbackQuery.message?.message_id;
+		const threadId = normalizeThreadId(ctx.callbackQuery.message);
+		if (!chatId || !msgId) return;
+		const key = chatKey(chatId, threadId);
+
+		try {
+			if (data.startsWith("q:") && deps.questions) {
+				const handled = await deps.questions.handleCallback(ctx, async (cbCtx, answerText) => {
+					const cbMsg = cbCtx.callbackQuery?.message;
+					if (!cbMsg) return;
+					await runTurn(cbCtx, deps, {
+						overrideText: answerText,
+						messages: [cbMsg as Message],
+					});
+				});
+				if (handled) return;
+			}
+			if (data === "menu:status") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:usage") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildUsageView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:compact") {
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Compacting context..." }).catch(() => {}),
+					handleCompactCommand(ctx, deps),
+				]);
+				return;
+			}
+			if (data === "menu:env") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildEnvView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:commands") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildCommandsView(deps, chatId, threadId, 0);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data.startsWith("cmds:page:")) {
+				const page = Number.parseInt(data.slice("cmds:page:".length), 10) || 0;
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildCommandsView(deps, chatId, threadId, page);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:model") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildModelView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:effort") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildEffortView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:mode") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildModeView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:sessions") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildSessionsView(deps, chatId, threadId, 0, undefined, false);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data.startsWith("model:set:") || data.startsWith("model:seti:")) {
+				let modelVal: string | undefined;
+				if (data.startsWith("model:set:")) {
+					modelVal = data.slice("model:set:".length);
+				} else {
+					const idx = Number.parseInt(data.slice("model:seti:".length), 10);
+					modelVal = Number.isInteger(idx) ? modelOptionCache.get(key)?.[idx] : undefined;
+				}
+				if (!modelVal) {
+					await ctx
+						.answerCallbackQuery({ text: "Model list expired, refresh /model" })
+						.catch(() => {});
+					return;
+				}
+				const session = await ensureChatSession(deps, chatId, threadId);
+				await applyModelSelection(deps, key, session, modelVal);
+				const view = await buildModelView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Model: ${modelVal}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("model:effort:")) {
+				const level = data.slice("model:effort:".length);
+				const session = await ensureChatSession(deps, chatId, threadId);
+				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
+				const view = await buildModelView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("effort:set:")) {
+				const level = data.slice("effort:set:".length);
+				const session = await ensureChatSession(deps, chatId, threadId);
+				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
+				const view = await buildEffortView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("mode:set:")) {
+				const modeId = data.slice("mode:set:".length);
+				const session = await ensureChatSession(deps, chatId, threadId);
+				await deps.acp.setMode(session.sessionId, modeId);
+				deps.store.updateSettings(key, deps.config.defaultCwd, { modeId });
+				const view = await buildModeView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Mode: ${modeId}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data === "sess:new") {
+				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				if (rec.sessionId) {
+					await deps.acp.closeSession(rec.sessionId).catch(() => {});
+				}
+				await startFreshChatSession({
+					deps,
+					chatId,
+					threadId,
+					cwd: rec.cwd,
+					additionalDirs: rec.additionalDirs,
+				});
+				sessionPageCache.delete(key);
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Started new session" }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data === "sess:fork") {
+				const current = await ensureChatSession(deps, chatId, threadId);
+				const forked = await deps.acp.forkSession({
+					sessionId: current.sessionId,
+					cwd: current.cwd,
+				});
+				deps.store.updateSettings(key, deps.config.defaultCwd, {
+					sessionId: forked.sessionId,
+					title: current.record.title ? `${current.record.title} (fork)` : null,
+				});
+				const updatedRec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				await applyPersistedSettings(deps.acp, forked.sessionId, updatedRec);
+				sessionPageCache.delete(key);
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Forked: ${forked.sessionId.slice(0, 8)}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("sess:page:")) {
+				const page = Number.parseInt(data.slice("sess:page:".length), 10) || 0;
+				const cachedFilter = sessionPageCache.get(key)?.filterQuery;
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildSessionsView(deps, chatId, threadId, page, cachedFilter, true);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data.startsWith("sess:resume:") || data.startsWith("sess:rtok:")) {
+				const cached = sessionPageCache.get(key);
+				let target: AcpSessionSummary | undefined;
+				if (data.startsWith("sess:resume:")) {
+					const sidOrIdx = data.slice("sess:resume:".length);
+					target = cached?.sessions.find((s) => s.sessionId === sidOrIdx);
+					if (!target) {
+						const fresh = await deps.acp.listSessions();
+						target = fresh.find((s) => s.sessionId === sidOrIdx);
+						if (!target && /^\d+$/.test(sidOrIdx)) {
+							const idx = Number.parseInt(sidOrIdx, 10);
+							target = (cached?.sessions ?? fresh)[idx];
+						}
+					}
+				} else {
+					const [, , idxStr, epochStr] = data.split(":");
+					const idx = Number.parseInt(idxStr ?? "", 10);
+					const epoch = Number.parseInt(epochStr ?? "", 10);
+					if (cached && cached.epoch === epoch && Number.isInteger(idx)) {
+						target = cached.sessions[idx];
+					}
+				}
+				if (!target) {
+					await ctx.answerCallbackQuery({ text: "Session list expired, refresh /sessions" }).catch(() => {});
+					return;
+				}
+				await resumeChatSession({
+					deps,
+					chatId,
+					threadId,
+					sessionId: target.sessionId,
+					cwd: target.cwd,
+					title: target.title ?? null,
+				});
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Session resumed" }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			await ctx.answerCallbackQuery().catch(() => {});
+		} catch (err) {
+			await ctx
+				.answerCallbackQuery({ text: cleanErrorMessage(err, 80), show_alert: true })
+				.catch(() => {});
+		}
+	});
+
+	// All text, slash pass-throughs (e.g. /compact, /plan, /goal, skills), and attachments
+	bot.on("message", async (ctx) => {
+		const rawText = ctx.message.text?.trim() ?? "";
+		if (rawText.startsWith("/")) {
+			const cmdToken = rawText.slice(1).split(/[\s@]/)[0]?.toLowerCase() ?? "";
+			if (BUILTIN_BOT_COMMANDS.has(cmdToken)) {
+				return;
+			}
+		} else if (rawText && deps.questions) {
+			const custom = await deps.questions.tryCaptureCustomAnswer(
+				ctx.chat.id,
+				getThreadId(ctx),
+				rawText,
+			);
+			if (custom.captured) {
+				if (custom.submitText) {
+					await runTurn(ctx, deps, { overrideText: custom.submitText });
+				}
+				return;
+			}
+		}
+		await runTurn(ctx, deps, { overrideText: rawText || undefined });
+	});
+}
