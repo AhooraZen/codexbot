@@ -3,6 +3,16 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.2] - 2026-12-26
+
+### Fixed
+- **CI lockfile sync**: updated `bun.lock` to match `@types/bun@^1.5.0` so `bun install --frozen-lockfile` passes in GitHub Actions.
+
+## [1.3.1] - 2026-12-26
+
+### Fixed
+- **Audit wave (`8cd172e`)**: fixed blank-line `lineIndex` mismatch and `lineIndex <= 0` empty truncation in `truncateCodexSessionToLine` (atomic `.tmp` + rename), dropped cumulative `total_token_usage` fallback in `measureCodexSessionContextUsage`, added 64 KB backwards tail-chunk reader + `(filePath, mtimeMs, size)` cache, validated `sessionId` format before rollout lookup/truncation, async permission rejection handling + guarded `respondPermission`, independent `autoApproveSessions` for pre-bind `bypass` mode, group `/stop` cross-user guard + `threadId`-scoped `active-turns.ts`, `QuestionBroker` `chat.id` check, bounded caches across `client.ts`/`commands.ts`/`questions.ts`, proxy credential redaction + MCP `timingSafeEqual`/`Host`/`Origin`/`args.blocks` redaction, `fetchPublicUrl` `redirect: "manual"`, `os.homedir()` defaults, `umask 077`, fail-closed `SHA256SUMS` verification, pinned `actions/checkout` SHA, `.github/workflows/ci.yml`, `scripts/check-parity.ts`, tightened `tests/e2e-codex-live.test.ts` & `tests/usage-env.test.ts`, and updated `README.md`.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added
