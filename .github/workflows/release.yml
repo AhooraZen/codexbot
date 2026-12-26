@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Resolve release tag
         id: meta
@@ -62,9 +62,13 @@ jobs:
             fi
           fi
 
-          if [ "$DOWNLOADED" -eq 1 ] && [ -f release-assets/SHA256SUMS ]; then
+          if [ "$DOWNLOADED" -eq 1 ]; then
+            if [ ! -f release-assets/SHA256SUMS ]; then
+              echo "::error::SHA256SUMS missing for downloaded bot_core binaries"
+              exit 1
+            fi
             (cd release-assets && sha256sum -c --ignore-missing SHA256SUMS)
-          elif [ "$DOWNLOADED" -eq 0 ]; then
+          else
             echo "::warning::No bot_core release assets found in ${CORE_REPO}; publishing without native binaries"
           fi
           ls -lh release-assets

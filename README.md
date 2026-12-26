@@ -133,13 +133,15 @@ Note that `codex-cli 0.180.0` rejects `approval_policy = "untrusted"`; use `on-r
 | --- | --- |
 | `/start`, `/help` | Shows the dashboard and command list. |
 | `/status` | Current session, workspace, model, effort, mode, and context usage. |
+| `/context` (`/ctx`) | Measure current session context tokens from live updates and rollout logs. |
 | `/usage` | Live session token and context window usage. |
 | `/new [cwd]` | Starts a fresh Codex session (optionally in another folder). |
 | `/sessions [page\|query]` | Browse, search, and resume past ACP sessions. |
+| `/undo [page]` | Rewind the conversation to an earlier prompt (truncates rollout JSONL). |
 | `/resume <id-prefix>` | Resume a session by ID prefix. |
 | `/fork` | Fork the active session. |
 | `/model`, `/effort`, `/mode` | Change model, reasoning effort, or execution mode. |
-| `/cwd [path]` | Switch workspace directory. |
+| `/cwd [path]` (`/cd`) | Show or switch workspace directory. |
 | `/add_dir <path>`, `/dirs [clear]` | Attach or clear extra directories for the session. |
 | `/ls [subpath]`, `/send <path> [caption]` | List files or send a local file directly to Telegram. |
 | `/env` | Shows runtime settings and MCP servers from `config.toml`. |
@@ -160,7 +162,31 @@ Every session automatically gets a loopback HTTP MCP server (`127.0.0.1`, random
 - `telegram_send_media_group` — send 2 to 10 local files as an album.
 - `telegram_send_rich_message` — send a standalone Bot API 10.4 Rich Message (`markdown`, `html`, or `blocks`).
 
+## Updating
+
+Linux / macOS:
+
+```bash
+./update.sh
+```
+
+Windows (PowerShell):
+
+```powershell
+.\update.ps1
+```
+
+Both pull the latest code, sync dependencies, download SHA-256-verified `bot_core` binaries from `AhooraZen/acpbot` when enabled/present, and optionally restart the daemon.
+
 ## Checks
+
+Enable the repo pre-commit hook (auto-bumps patch version unless `package.json` version is already staged or `SKIP_VERSION_BUMP=1`):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Run checks manually:
 
 ```bash
 bun run typecheck

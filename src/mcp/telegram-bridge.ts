@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Server } from "bun";
 import { type Api, InputFile } from "grammy";
 import { z } from "zod";
@@ -122,6 +122,20 @@ function hasThinkingBlock(blocks: readonly Record<string, unknown>[], depth = 0)
 		}
 	}
 	return false;
+}
+
+function redactBlockStrings(value: unknown, depth = 0): unknown {
+	if (depth > 20) return value;
+	if (typeof value === "string") return redactSensitiveSecrets(value);
+	if (Array.isArray(value)) return value.map((item) => redactBlockStrings(item, depth + 1));
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			out[k] = redactBlockStrings(v, depth + 1);
+		}
+		return out;
+	}
+	return value;
 }
 
 function stripCodeForRefScan(markup: string, isHtml: boolean): string {
@@ -402,11 +416,38 @@ export class TelegramMcpBridge {
 		if (req.method !== "POST") {
 			return new Response("Not Found", { status: 404 });
 		}
-		const prefix = `/mcp/${this.secret}/`;
-		if (!url.pathname.startsWith(prefix)) {
+		if (req.headers.has("origin")) {
 			return new Response("Forbidden", { status: 403 });
 		}
-		const rawKey = url.pathname.slice(prefix.length);
+		const hostHeader = req.headers.get("host");
+		if (hostHeader) {
+			const host = hostHeader.toLowerCase();
+			if (
+				!host.startsWith("127.0.0.1:") &&
+				host !== "127.0.0.1" &&
+				!host.startsWith("localhost:") &&
+				host !== "localhost" &&
+				!host.startsWith("[::1]:") &&
+				host !== "[::1]"
+			) {
+				return new Response("Forbidden", { status: 403 });
+			}
+		}
+		if (!url.pathname.startsWith("/mcp/")) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		const afterMcp = url.pathname.slice("/mcp/".length);
+		const slashIdx = afterMcp.indexOf("/");
+		if (slashIdx <= 0) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		const providedSecret = afterMcp.slice(0, slashIdx);
+		const rawKey = afterMcp.slice(slashIdx + 1);
+		const a = Buffer.from(providedSecret, "utf8");
+		const b = Buffer.from(this.secret, "utf8");
+		if (a.length !== b.length || !timingSafeEqual(a, b)) {
+			return new Response("Forbidden", { status: 403 });
+		}
 		let chatKey: string;
 		try {
 			chatKey = decodeURIComponent(rawKey);
@@ -596,7 +637,9 @@ export class TelegramMcpBridge {
 						)
 					: undefined;
 				const richPayload: Record<string, unknown> = {
-					...(normalizedHtml ? { html: normalizedHtml } : { blocks: args.blocks }),
+					...(normalizedHtml
+						? { html: normalizedHtml }
+						: { blocks: redactBlockStrings(args.blocks) }),
 					...(args.is_rtl ? { is_rtl: true } : {}),
 					...(args.skip_entity_detection ? { skip_entity_detection: true } : {}),
 					...(resolvedMedia.length > 0 ? { media: resolvedMedia } : {}),

@@ -1,7 +1,37 @@
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpSessionSummary } from "./types";
+
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,}$/;
+const MAX_CACHE_ENTRIES = 256;
+
+const sessionFileCache = new Map<string, string>();
+const sessionPromptsCache = new Map<
+	string,
+	{ mtimeMs: number; size: number; prompts: CodexPromptEntry[] }
+>();
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+	if (map.has(key)) {
+		map.delete(key);
+	} else if (map.size >= maxSize) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(key, value);
+}
+
+function isEnoent(err: unknown): boolean {
+	return (err as { code?: unknown } | null)?.code === "ENOENT";
+}
+
+export function invalidateCodexSessionFileCache(sessionId: string, codexHome?: string): void {
+	const cleanId = sessionId.trim();
+	if (!cleanId) return;
+	const sessionsRoot = join(resolveCodexHomeDir(codexHome), "sessions");
+	sessionFileCache.delete(`${sessionsRoot}\0${cleanId}`);
+}
 
 export function parseUpdatedAtMs(iso?: string): number {
 	if (!iso || (iso.charCodeAt(0) === 48 && iso.startsWith("0001-01-01"))) return 0;
@@ -69,10 +99,21 @@ function walkFindSessionJsonl(dir: string, sessionId: string, depth: number): st
 /** Locate the local Codex rollout JSONL file for a session ID, if present. */
 export function findCodexSessionFile(sessionId: string, codexHome?: string): string | null {
 	const cleanId = sessionId.trim();
-	if (!cleanId) return null;
+	if (!cleanId || !SESSION_ID_RE.test(cleanId)) return null;
 	const sessionsRoot = join(resolveCodexHomeDir(codexHome), "sessions");
+	const cacheKey = `${sessionsRoot}\0${cleanId}`;
+	const cached = sessionFileCache.get(cacheKey);
+	if (cached) {
+		if (existsSync(cached)) return cached;
+		sessionFileCache.delete(cacheKey);
+		sessionPromptsCache.delete(cached);
+	}
 	if (!existsSync(sessionsRoot)) return null;
-	return walkFindSessionJsonl(sessionsRoot, cleanId, 0);
+	const found = walkFindSessionJsonl(sessionsRoot, cleanId, 0);
+	if (found) {
+		setBounded(sessionFileCache, cacheKey, found, MAX_CACHE_ENTRIES);
+	}
+	return found;
 }
 
 export interface CodexPromptEntry {
@@ -120,11 +161,20 @@ export function readCodexSessionPrompts(
 	const filePath = findCodexSessionFile(sessionId, codexHome);
 	if (!filePath) return [];
 	let raw: string;
+	let info: { mtimeMs: number; size: number };
 	try {
-		const info = statSync(filePath);
+		info = statSync(filePath);
 		if (info.size === 0 || info.size > 64 * 1024 * 1024) return [];
+		const cached = sessionPromptsCache.get(filePath);
+		if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+			return [...cached.prompts];
+		}
 		raw = readFileSync(filePath, "utf8");
-	} catch {
+	} catch (err) {
+		if (isEnoent(err)) {
+			invalidateCodexSessionFileCache(sessionId, codexHome);
+			sessionPromptsCache.delete(filePath);
+		}
 		return [];
 	}
 
@@ -165,7 +215,13 @@ export function readCodexSessionPrompts(
 
 	const chosen = eventPrompts.length > 0 ? eventPrompts : responsePrompts;
 	chosen.reverse();
-	return chosen;
+	setBounded(
+		sessionPromptsCache,
+		filePath,
+		{ mtimeMs: info.mtimeMs, size: info.size, prompts: chosen },
+		MAX_CACHE_ENTRIES,
+	);
+	return [...chosen];
 }
 
 export interface TruncateSessionResult {
@@ -190,16 +246,31 @@ export function truncateCodexSessionToLine(
 	}
 	try {
 		const raw = readFileSync(filePath, "utf8");
-		const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
-		if (lineIndex <= 0) {
-			return { ok: true, remainingLines: 0, deletedLines: lines.length };
+		const lines = raw.split(/\r?\n/);
+		if (lines.length > 0 && lines[lines.length - 1] === "") {
+			lines.pop();
 		}
-		const keepCount = Math.min(lineIndex, lines.length);
+		const keepCount = lineIndex <= 0 ? 0 : Math.min(lineIndex, lines.length);
 		const kept = lines.slice(0, keepCount);
 		const deleted = Math.max(0, lines.length - keepCount);
-		writeFileSync(filePath, `${kept.join("\n")}\n`, "utf8");
+		const content = kept.length > 0 ? `${kept.join("\n")}\n` : "";
+		const tmpPath = `${filePath}.tmp.${process.pid}`;
+		try {
+			writeFileSync(tmpPath, content, "utf8");
+			renameSync(tmpPath, filePath);
+		} catch (writeErr) {
+			try {
+				unlinkSync(tmpPath);
+			} catch {}
+			throw writeErr;
+		}
+		sessionPromptsCache.delete(filePath);
 		return { ok: true, remainingLines: kept.length, deletedLines: deleted };
 	} catch (err) {
+		if (isEnoent(err)) {
+			invalidateCodexSessionFileCache(sessionId, codexHome);
+			sessionPromptsCache.delete(filePath);
+		}
 		const message = err instanceof Error ? err.message : String(err);
 		return { ok: false, remainingLines: 0, deletedLines: 0, error: message };
 	}

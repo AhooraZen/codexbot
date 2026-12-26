@@ -238,8 +238,8 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 				store.getChatSession(chatKey(stopChatId, stop.message_thread_id)) ??
 				store.getChatSession(chatKey(stopChatId));
 			setChatAbortEpoch(stopChatId, Date.now(), stopUserId);
-			abortActiveTurn(stopChatId, "user_stop", stopUserId);
-			if (rec?.sessionId) {
+			const aborted = abortActiveTurn(stopChatId, "user_stop", stopUserId);
+			if (rec?.sessionId && (aborted || active || stopChatId > 0)) {
 				acp.cancel(rec.sessionId);
 				permissions.cancelForSession(rec.sessionId);
 			}

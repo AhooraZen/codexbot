@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCodexChildEnv } from "../src/acp/env";
@@ -184,6 +184,102 @@ describe("codex env, MCP config, and context usage helpers", () => {
 			expect(trunc).toEqual({ ok: true, remainingLines: 3, deletedLines: 2 });
 			expect(readCodexSessionPrompts(sid, home).map((p) => p.text)).toEqual(["first user prompt"]);
 			expect(measureCodexSessionContextUsage(sid, home)?.compactedAfterLastTokenCount).toBe(false);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	test("rollout JSONL edge cases: malformed lines, blank lines + truncate, lineIndex <= 0, response_item fallback, boilerplate stripping, no total_token_usage fallback", () => {
+		const home = mkdtempSync(join(tmpdir(), "codexbot-rollout-edge-"));
+		try {
+			const sid = "0195aaaa-bbbb-cccc-dddd-000000000002";
+			const dayDir = join(home, "sessions", "2026", "12", "26");
+			mkdirSync(dayDir, { recursive: true });
+			const filePath = join(dayDir, `rollout-2026-12-26T10-00-00-${sid}.jsonl`);
+			const lines = [
+				JSON.stringify({ timestamp: "2026-12-26T10:00:00Z", type: "session_meta", payload: { id: sid } }),
+				"",
+				"{not valid json",
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:01Z",
+					type: "response_item",
+					payload: {
+						type: "message",
+						role: "user",
+						content: [{ type: "input_text", text: "<environment_context>cwd=/tmp</environment_context>" }],
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:02Z",
+					type: "response_item",
+					payload: {
+						type: "message",
+						role: "user",
+						content: [{ type: "input_text", text: "# AGENTS.md instructions\nrule" }],
+					},
+				}),
+				"",
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:03Z",
+					type: "response_item",
+					payload: {
+						type: "message",
+						role: "user",
+						content: [{ type: "input_text", text: "real fallback prompt 1" }],
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:04Z",
+					type: "event_msg",
+					payload: {
+						type: "token_count",
+						info: {
+							model_context_window: 200_000,
+							total_token_usage: {
+								input_tokens: 90_000,
+								output_tokens: 5_000,
+								total_tokens: 95_000,
+							},
+						},
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:05Z",
+					type: "response_item",
+					payload: {
+						type: "message",
+						role: "user",
+						content: [{ type: "text", text: "real fallback prompt 2" }],
+					},
+				}),
+			];
+			writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+
+			// Cumulative total_token_usage alone must NOT be used as context usage
+			expect(measureCodexSessionContextUsage(sid, home)).toBeNull();
+
+			// Malformed JSON and boilerplate skipped; response_item fallback picks real prompts
+			const prompts = readCodexSessionPrompts(sid, home);
+			expect(prompts.map((p) => p.text)).toEqual([
+				"real fallback prompt 2",
+				"real fallback prompt 1",
+			]);
+			const targetLine = prompts[0]!.lineIndex;
+			expect(targetLine).toBe(8);
+
+			// Truncate before targetLine preserves exact alignment even with blank lines
+			const trunc = truncateCodexSessionToLine(sid, targetLine, home);
+			expect(trunc.ok).toBe(true);
+			expect(readCodexSessionPrompts(sid, home).map((p) => p.text)).toEqual([
+				"real fallback prompt 1",
+			]);
+
+			// lineIndex <= 0 must actually truncate the file on disk
+			const truncZero = truncateCodexSessionToLine(sid, 0, home);
+			expect(truncZero.ok).toBe(true);
+			expect(truncZero.remainingLines).toBe(0);
+			expect(readFileSync(filePath, "utf8")).toBe("");
+			expect(readCodexSessionPrompts(sid, home)).toEqual([]);
 		} finally {
 			rmSync(home, { recursive: true, force: true });
 		}

@@ -6,6 +6,7 @@ PID_FILE="$DIR/data/codexbot.pid"
 LOG_FILE="$DIR/codexbot.log"
 UNIT="codexbot.service"
 
+umask 077
 mkdir -p "$DIR/data"
 
 # Ensure user-local toolchains (codex-acp, codex, bun, cargo) are always on PATH even under systemd-run/cron

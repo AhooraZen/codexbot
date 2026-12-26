@@ -32,6 +32,17 @@ interface PendingQuestionState {
 const QUESTION_TTL_MS = 15 * 60_000;
 const HANDLED_TOOL_CALL_TTL_MS = 60 * 60_000;
 const MAX_HANDLED_PER_SCOPE = 200;
+const MAX_SCOPES = 500;
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+	if (map.has(key)) {
+		map.delete(key);
+	} else if (map.size >= maxSize) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(key, value);
+}
 const TERMINAL_ERROR_STATUSES = new Set([
 	"failed",
 	"error",
@@ -368,8 +379,8 @@ export class QuestionBroker {
 		let bucket = store.get(scope);
 		if (!bucket) {
 			bucket = new Map<string, number>();
-			store.set(scope, bucket);
 		}
+		setBoundedMap(store, scope, bucket, MAX_SCOPES);
 		for (const [entryId, expiresAt] of bucket) {
 			if (expiresAt <= now) bucket.delete(entryId);
 		}
@@ -558,7 +569,7 @@ export class QuestionBroker {
 
 	clearForChat(chatId: number, threadId?: number): void {
 		const key = chatKey(chatId, threadId);
-		this.clearEpoch.set(key, (this.clearEpoch.get(key) ?? 0) + 1);
+		setBoundedMap(this.clearEpoch, key, (this.clearEpoch.get(key) ?? 0) + 1, MAX_SCOPES);
 		const existingToken = this.tokenByChat.get(key);
 		if (existingToken) {
 			const existing = this.pendingByToken.get(existingToken);
@@ -678,6 +689,10 @@ export class QuestionBroker {
 		const state = this.pendingByToken.get(token);
 		if (!state) {
 			await ctx.answerCallbackQuery({ text: "Question already answered or expired" }).catch(() => {});
+			return true;
+		}
+		if (ctx.chat && ctx.chat.id !== state.chatId) {
+			await ctx.answerCallbackQuery({ text: "Chat mismatch", show_alert: true }).catch(() => {});
 			return true;
 		}
 

@@ -1,7 +1,31 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { findCodexSessionFile, resolveCodexHomeDir } from "./sessions";
+import {
+	findCodexSessionFile,
+	invalidateCodexSessionFileCache,
+	resolveCodexHomeDir,
+} from "./sessions";
+
+const TAIL_CHUNK_BYTES = 64 * 1024;
+const MAX_USAGE_CACHE = 256;
+const usageCache = new Map<
+	string,
+	{ mtimeMs: number; size: number; result: CodexMeasuredContext | null }
+>();
+
+function setBoundedUsageCache(
+	key: string,
+	value: { mtimeMs: number; size: number; result: CodexMeasuredContext | null },
+): void {
+	if (usageCache.has(key)) {
+		usageCache.delete(key);
+	} else if (usageCache.size >= MAX_USAGE_CACHE) {
+		const oldest = usageCache.keys().next().value;
+		if (oldest !== undefined) usageCache.delete(oldest);
+	}
+	usageCache.set(key, value);
+}
 
 export interface CodexMcpEntry {
 	readonly name: string;
@@ -172,7 +196,8 @@ function asFiniteNumber(v: unknown): number {
 
 /**
  * Measure session context usage directly from a local Codex rollout JSONL file.
- * Returns null if no rollout file or `token_count` event exists yet.
+ * Reads backwards from EOF in 64 KB chunks and caches by (filePath, mtimeMs, size).
+ * Returns null if no rollout file or `token_count` event with `last_token_usage` exists yet.
  */
 export function measureCodexSessionContextUsage(
 	sessionId: string,
@@ -180,67 +205,125 @@ export function measureCodexSessionContextUsage(
 ): CodexMeasuredContext | null {
 	const filePath = findCodexSessionFile(sessionId, codexHome);
 	if (!filePath) return null;
-	let raw: string;
+	let info: { mtimeMs: number; size: number };
 	try {
-		const info = statSync(filePath);
+		info = statSync(filePath);
 		if (info.size === 0 || info.size > 64 * 1024 * 1024) return null;
-		raw = readFileSync(filePath, "utf8");
-	} catch {
+	} catch (err) {
+		if ((err as { code?: unknown } | null)?.code === "ENOENT") {
+			invalidateCodexSessionFileCache(sessionId, codexHome);
+			usageCache.delete(filePath);
+		}
 		return null;
 	}
 
-	const lines = raw.split(/\r?\n/);
-	let lastMeasured: CodexMeasuredContext | null = null;
-	let lastTokenLine = -1;
-	let lastCompactLine = -1;
+	const cached = usageCache.get(filePath);
+	if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+		return cached.result;
+	}
 
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (!line || !line.includes("event_msg")) continue;
-		let obj: Record<string, unknown>;
-		try {
-			obj = JSON.parse(line) as Record<string, unknown>;
-		} catch {
-			continue;
+	let fd: number;
+	try {
+		fd = openSync(filePath, "r");
+	} catch (err) {
+		if ((err as { code?: unknown } | null)?.code === "ENOENT") {
+			invalidateCodexSessionFileCache(sessionId, codexHome);
+			usageCache.delete(filePath);
 		}
-		if (obj.type !== "event_msg" || !obj.payload || typeof obj.payload !== "object") continue;
-		const payload = obj.payload as Record<string, unknown>;
-		if (payload.type === "context_compacted") {
-			lastCompactLine = i;
-			continue;
-		}
-		if (payload.type !== "token_count" || !payload.info || typeof payload.info !== "object") {
-			continue;
-		}
-		const info = payload.info as Record<string, unknown>;
-		const lastUsage = (info.last_token_usage ?? info.total_token_usage) as
-			| Record<string, unknown>
-			| undefined;
-		if (!lastUsage || typeof lastUsage !== "object") continue;
-		const inputTokens = asFiniteNumber(lastUsage.input_tokens);
-		const cachedInputTokens = asFiniteNumber(lastUsage.cached_input_tokens);
-		const outputTokens = asFiniteNumber(lastUsage.output_tokens);
-		const reasoningTokens = asFiniteNumber(lastUsage.reasoning_output_tokens);
-		const totalRaw = asFiniteNumber(lastUsage.total_tokens);
-		const used = totalRaw > 0 ? totalRaw : inputTokens + cachedInputTokens + outputTokens;
-		const windowSize = asFiniteNumber(info.model_context_window);
-		lastTokenLine = i;
-		lastMeasured = {
-			used,
-			size: windowSize > 0 ? windowSize : CODEX_DEFAULT_CONTEXT_LIMIT,
-			inputTokens,
-			cachedInputTokens,
-			outputTokens,
-			reasoningTokens,
-			lineIndex: i,
-			filePath,
-			compactedAfterLastTokenCount: false,
+		return null;
+	}
+
+	let result: CodexMeasuredContext | null = null;
+	try {
+		let pos = info.size;
+		let remainder: Buffer = Buffer.alloc(0);
+		let compactedAfterLastTokenCount = false;
+
+		const inspectLine = (lineBuf: Buffer): CodexMeasuredContext | null => {
+			if (lineBuf.length === 0) return null;
+			const line = lineBuf.toString("utf8");
+			if (!line.includes("event_msg")) return null;
+			let obj: Record<string, unknown>;
+			try {
+				obj = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				return null;
+			}
+			if (obj.type !== "event_msg" || !obj.payload || typeof obj.payload !== "object") {
+				return null;
+			}
+			const payload = obj.payload as Record<string, unknown>;
+			if (payload.type === "context_compacted") {
+				compactedAfterLastTokenCount = true;
+				return null;
+			}
+			if (
+				payload.type !== "token_count" ||
+				!payload.info ||
+				typeof payload.info !== "object"
+			) {
+				return null;
+			}
+			const tokenInfo = payload.info as Record<string, unknown>;
+			const lastUsage = tokenInfo.last_token_usage as
+				| Record<string, unknown>
+				| undefined;
+			if (!lastUsage || typeof lastUsage !== "object") return null;
+			const inputTokens = asFiniteNumber(lastUsage.input_tokens);
+			const cachedInputTokens = asFiniteNumber(lastUsage.cached_input_tokens);
+			const outputTokens = asFiniteNumber(lastUsage.output_tokens);
+			const reasoningTokens = asFiniteNumber(lastUsage.reasoning_output_tokens);
+			const totalRaw = asFiniteNumber(lastUsage.total_tokens);
+			const used = totalRaw > 0 ? totalRaw : inputTokens + cachedInputTokens + outputTokens;
+			const windowSize = asFiniteNumber(tokenInfo.model_context_window);
+			return {
+				used,
+				size: windowSize > 0 ? windowSize : CODEX_DEFAULT_CONTEXT_LIMIT,
+				inputTokens,
+				cachedInputTokens,
+				outputTokens,
+				reasoningTokens,
+				lineIndex: -1,
+				filePath,
+				compactedAfterLastTokenCount,
+			};
 		};
+
+		while (pos > 0) {
+			const readLen = Math.min(TAIL_CHUNK_BYTES, pos);
+			pos -= readLen;
+			const chunk = Buffer.allocUnsafe(readLen);
+			const bytesRead = readSync(fd, chunk, 0, readLen, pos);
+			if (bytesRead <= 0) break;
+			const data =
+				remainder.length > 0
+					? Buffer.concat([chunk.subarray(0, bytesRead), remainder])
+					: chunk.subarray(0, bytesRead);
+
+			let lineEnd = data.length;
+			for (let i = data.length - 1; i >= 0; i--) {
+				if (data[i] === 0x0a) {
+					const found = inspectLine(data.subarray(i + 1, lineEnd));
+					if (found) {
+						result = found;
+						break;
+					}
+					lineEnd = i;
+				}
+			}
+			if (result) break;
+			remainder = Buffer.from(data.subarray(0, lineEnd));
+		}
+
+		if (!result && remainder.length > 0) {
+			result = inspectLine(remainder);
+		}
+	} catch {
+		return null;
+	} finally {
+		closeSync(fd);
 	}
 
-	if (!lastMeasured) return null;
-	if (lastCompactLine > lastTokenLine) {
-		return { ...lastMeasured, compactedAfterLastTokenCount: true };
-	}
-	return lastMeasured;
+	setBoundedUsageCache(filePath, { mtimeMs: info.mtimeMs, size: info.size, result });
+	return result;
 }

@@ -12,7 +12,11 @@ import { chatKey, SessionStore } from "../src/store";
 import { formatReplyContextPrefix } from "../src/telegram/utils/quote";
 import { type MockServerHandle, startMockOpenAIServer } from "./helpers/mock-openai-responses";
 
-const CODEX_ACP_BIN = "/home/ahoura/.local/bin/codex-acp";
+const CODEX_ACP_BIN =
+	process.env.CODEX_ACP_BIN ||
+	Bun.which("codex-acp") ||
+	"/home/ahoura/.local/bin/codex-acp";
+const HAS_CODEX_ACP = existsSync(CODEX_ACP_BIN);
 const REPO_ROOT = join(import.meta.dir, "..");
 const AUTH_USER_ID = 4242;
 const UNAUTH_USER_ID = 9999;
@@ -24,6 +28,7 @@ const BOT_USERNAME = "codexbot_e2e";
 interface CapturedApiCall {
 	readonly method: string;
 	readonly payload: Record<string, unknown>;
+	readonly returnedMessageId?: number;
 }
 
 function extractText(payload: Record<string, unknown>): string {
@@ -249,8 +254,8 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 	};
 
 	beforeAll(async () => {
-		if (!existsSync(CODEX_ACP_BIN)) {
-			throw new Error(`Missing codex-acp binary at ${CODEX_ACP_BIN}`);
+		if (!HAS_CODEX_ACP) {
+			return;
 		}
 		tempRoot = mkdtempSync(join(tmpdir(), "codexbot-e2e-"));
 		codexHome = join(tempRoot, "codex-home");
@@ -305,8 +310,8 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 
 		botBundle.bot.api.config.use(async (_prev, method, payload) => {
 			const rec = (payload ?? {}) as Record<string, unknown>;
-			apiCalls.push({ method, payload: rec });
 			if (method === "getMe") {
+				apiCalls.push({ method, payload: rec });
 				return { ok: true, result: botBundle.bot.botInfo } as never;
 			}
 			const methodName = method as string;
@@ -319,6 +324,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 				const messageId =
 					typeof rec.message_id === "number" ? rec.message_id : nextMsgId++;
 				const chatId = typeof rec.chat_id === "number" ? rec.chat_id : PV_CHAT_ID;
+				apiCalls.push({ method, payload: rec, returnedMessageId: messageId });
 				return {
 					ok: true,
 					result: {
@@ -332,6 +338,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 					},
 				} as never;
 			}
+			apiCalls.push({ method, payload: rec });
 			if (method === "answerCallbackQuery" || method === "deleteMessage" || method === "sendChatAction" || method === "sendMessageDraft") {
 				return { ok: true, result: true } as never;
 			}
@@ -395,7 +402,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(formatted.length).toBeGreaterThan(4500);
 	});
 
-	test("3. Basic prompt + streaming text reply + usage_update", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("3. Basic prompt + streaming text reply + usage_update", async () => {
 		mockServer.reset();
 		clearCalls();
 		await sendText("hello live e2e");
@@ -408,7 +415,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(cache?.usage?.used ?? 0).toBeGreaterThan(0);
 	}, 30_000);
 
-	test("4. Reasoning/thinking summary streamed + rendered", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("4. Reasoning/thinking summary streamed + rendered", async () => {
 		mockServer.reset();
 		clearCalls();
 		await sendText("MOCK_REASONING explain 2+2");
@@ -422,7 +429,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(combined.length + drafts.length).toBeGreaterThan(20);
 	}, 30_000);
 
-	test("5. Tool call roundtrip (mock function_call -> output -> final reply)", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("5. Tool call roundtrip (mock function_call -> output -> final reply)", async () => {
 		mockServer.reset();
 		clearCalls();
 		// Enable bypass so codex-acp can run shell tool non-interactively
@@ -437,11 +444,11 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		const reqs = mockServer.getRequests();
 		const sawToolOutput = reqs.some((r) => r.toolOutputs.length > 0);
 		const combined = sentCalls().map((c) => extractText(c.payload)).join("\n");
-		expect(sawToolOutput || combined.includes("MOCK_TOOL_RESULT") || combined.includes("MOCK_REPLY")).toBe(true);
+		expect(sawToolOutput || combined.includes("MOCK_TOOL_RESULT")).toBe(true);
 		expect(reqs.length).toBeGreaterThanOrEqual(2);
 	}, 35_000);
 
-	test("6. /model search & switching", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("6. /model search & switching", async () => {
 		clearCalls();
 		await sendText("/model gpt-6.3");
 		const out = sentCalls().map((c) => extractText(c.payload)).join("\n");
@@ -451,7 +458,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(out.toLowerCase().includes("6.3") || out.toLowerCase().includes("astra") || buttons.length > 0).toBe(true);
 	}, 20_000);
 
-	test("7. /effort valid switch + invalid rejection w/ clickable buttons + mock sees reasoning.effort", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("7. /effort valid switch + invalid rejection w/ clickable buttons + mock sees reasoning.effort", async () => {
 		clearCalls();
 		await sendText("/effort bogus-level");
 		const invalidOut = sentCalls().map((c) => extractText(c.payload)).join("\n");
@@ -472,7 +479,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(agentReqs.some((r) => r.reasoningEffort === "high")).toBe(true);
 	}, 30_000);
 
-	test("8. /mode including bypass auto-approve", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("8. /mode including bypass auto-approve", async () => {
 		clearCalls();
 		await sendText("/mode");
 		const out = sentCalls().map((c) => extractText(c.payload)).join("\n");
@@ -487,7 +494,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(rec?.modeId).toBe(BYPASS_MODE_ID);
 	}, 20_000);
 
-	test("9. /status & /context (/ctx) exact token readout", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("9. /status & /context (/ctx) exact token readout", async () => {
 		clearCalls();
 		await sendText("/status");
 		const statusOut = sentCalls().map((c) => extractText(c.payload)).join("\n");
@@ -499,40 +506,53 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(ctxOut.toLowerCase()).toMatch(/context|token|usage/);
 	}, 20_000);
 
-	test("10. /compact runs cleanly", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("10. /compact runs cleanly", async () => {
 		clearCalls();
 		await sendText("/compact");
 		const out = sentCalls().map((c) => extractText(c.payload)).join("\n");
-		expect(out.length).toBeGreaterThan(0);
+		expect(out.toLowerCase()).toMatch(/compact|context|token/);
+		expect(out.toLowerCase()).not.toContain("currently running");
 	}, 30_000);
 
-	test("11. /stop mid-stream on slow SSE response", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("11. /stop mid-stream on slow SSE response", async () => {
 		mockServer.reset();
 		clearCalls();
 		const turnPromise = sendText("MOCK_SLOW stream lots of chunks");
-		const started = await waitFor(() => mockServer.getRequests().length >= 1, 10_000);
+		const started = await waitFor(
+			() =>
+				mockServer.getRequests().some((r) => r.inputText.toLowerCase().includes("mock_slow")) &&
+				(apiCalls.some((c) => c.method === "sendMessageDraft") || sentCalls().length > 0),
+			10_000,
+			25,
+		);
 		expect(started).toBe(true);
-		await new Promise((r) => setTimeout(r, 350));
 		await sendText("/stop");
 		await turnPromise;
 		const stopOut = sentCalls().map((c) => extractText(c.payload)).join("\n");
 		expect(stopOut.length).toBeGreaterThan(0);
+		expect(stopOut.toLowerCase()).not.toContain("nothing is currently running");
 	}, 30_000);
 
-	test("12. /steer mid-stream on slow SSE response", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("12. /steer mid-stream on slow SSE response", async () => {
 		mockServer.reset();
 		clearCalls();
 		const turnPromise = sendText("MOCK_SLOW initial slow task");
-		const started = await waitFor(() => mockServer.getRequests().length >= 1, 10_000);
+		const started = await waitFor(
+			() =>
+				mockServer.getRequests().some((r) => r.inputText.toLowerCase().includes("mock_slow")) &&
+				(apiCalls.some((c) => c.method === "sendMessageDraft") || sentCalls().length > 0),
+			10_000,
+			25,
+		);
 		expect(started).toBe(true);
-		await new Promise((r) => setTimeout(r, 300));
 		await sendText("/steer redirect to concise answer");
 		await turnPromise;
 		const out = sentCalls().map((c) => extractText(c.payload)).join("\n");
-		expect(out.length).toBeGreaterThan(0);
+		expect(out.toLowerCase()).toMatch(/steer|redirect|mock_reply/);
+		expect(mockServer.getRequests().length).toBeGreaterThanOrEqual(2);
 	}, 35_000);
 
-	test("13. /fork, /sessions, /undo", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("13. /fork, /sessions, /undo", async () => {
 		clearCalls();
 		await sendText("/sessions");
 		const sessOut = sentCalls().map((c) => extractText(c.payload)).join("\n");
@@ -544,9 +564,9 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		const forkOut = sentCalls().map((c) => extractText(c.payload)).join("\n");
 		const afterFork = store.getChatSession(chatKey(PV_CHAT_ID))?.sessionId;
 		expect(forkOut.length).toBeGreaterThan(0);
+		expect(beforeFork).toBeTruthy();
 		expect(afterFork).toBeTruthy();
-		// Fork either creates a new session or reports cleanly
-		expect(typeof beforeFork === "string").toBe(true);
+		expect(afterFork).not.toBe(beforeFork);
 
 		clearCalls();
 		await sendText("/undo");
@@ -554,7 +574,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(undoOut.toLowerCase()).toMatch(/undo|rewind|prompt|fresh|no /);
 	}, 30_000);
 
-	test("14. Group auth/trigger + Option B collapsed <details> w/ nested Thinking · Tools", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("14. Group auth/trigger + Option B collapsed <details> w/ nested Thinking · Tools", async () => {
 		clearCalls();
 		// Indirect reply chain through unauthorized user must be ignored
 		await sendText("should be ignored", {
@@ -575,7 +595,7 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 		expect(rawAll).toMatch(/details|expandable|is_collapsed|isCollapsed/);
 	}, 35_000);
 
-	test("15. Permission prompt auto-delete after allow/deny", async () => {
+	test.skipIf(!HAS_CODEX_ACP)("15. Permission prompt auto-delete after allow/deny", async () => {
 		clearCalls();
 		const sentIds: number[] = [];
 		const deletedIds: number[] = [];
@@ -602,22 +622,27 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 			};
 			await botBundle.permissions.handleRequest(req);
 			for (const c of apiCalls) {
-				if (c.method === "sendRichMessage" || c.method === "sendMessage") {
-					sentIds.push(typeof c.payload.message_id === "number" ? c.payload.message_id : -1);
+				if (
+					(c.method === "sendRichMessage" || c.method === "sendMessage") &&
+					typeof c.returnedMessageId === "number"
+				) {
+					sentIds.push(c.returnedMessageId);
 				}
 			}
+			expect(sentIds.length).toBeGreaterThanOrEqual(1);
+			const promptMsgId = sentIds[0]!;
 			const buttons = sentCalls().flatMap((c) => extractCallbackButtons(c.payload));
 			const denyBtn = buttons.find((b) => b.data.startsWith("perm:") && b.data.endsWith(":1"));
 			expect(denyBtn).toBeTruthy();
 
-			await dispatch(makeCallbackUpdate(nextUpdateId++, "cb-perm-deny", denyBtn!.data, PV_CHAT_ID, 555));
+			await dispatch(makeCallbackUpdate(nextUpdateId++, "cb-perm-deny", denyBtn!.data, PV_CHAT_ID, promptMsgId));
 			for (const c of apiCalls) {
 				if (c.method === "deleteMessage" && typeof c.payload.message_id === "number") {
 					deletedIds.push(c.payload.message_id);
 				}
 			}
 			expect(rpcReply).toEqual({ outcome: "selected", optionId: "reject-once" });
-			expect(deletedIds.length).toBeGreaterThanOrEqual(1);
+			expect(deletedIds).toContain(promptMsgId);
 			botBundle.permissions.unbindSession(sessionId);
 		} finally {
 			acp.respondPermission = origRespond;

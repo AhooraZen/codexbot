@@ -219,7 +219,11 @@ export async function applyPersistedSettings(
 			(m) => m.id === "agent-full-access" || m.id === "auto",
 		)?.id;
 		if (backendBypass && cache?.modes?.currentModeId !== backendBypass) {
-			parallelOps.push(acp.setMode(sessionId, backendBypass).catch(() => {}));
+			parallelOps.push(
+				acp.setMode(sessionId, backendBypass).catch((err) => {
+					console.warn("[turn] failed to apply persisted bypass mode:", err);
+				}),
+			);
 		}
 	} else if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
 		parallelOps.push(

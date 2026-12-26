@@ -57,7 +57,18 @@ const SetConfigResultSchema = z.object({
 
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
 const LIST_SESSIONS_CACHE_TTL_MS = 8_000;
+const MAX_SESSION_CACHE = 500;
 const EFFORT_OPTION_IDS = new Set(["reasoning_effort", "thought_level", "effort"]);
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+	if (map.has(key)) {
+		map.delete(key);
+	} else if (map.size >= maxSize) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(key, value);
+}
 
 /** Find the session's reasoning/effort config option across codex-acp and legacy/mock schemas. */
 export function findEffortConfigOption(
@@ -421,11 +432,11 @@ export class AcpClient {
 				options: parsed.data.options,
 			};
 			for (const handler of this.permissionListeners) {
-				try {
-					void handler(req);
-				} catch (err) {
-					console.error("[acp] permission listener error:", err);
-				}
+				Promise.resolve()
+					.then(() => handler(req))
+					.catch((err) => {
+						console.error("[acp] permission listener error:", err);
+					});
 			}
 			return;
 		}
@@ -480,8 +491,8 @@ export class AcpClient {
 				configOptions: [],
 				availableCommands: [],
 			};
-			this.sessionCache.set(sessionId, cache);
 		}
+		setBounded(this.sessionCache, sessionId, cache, MAX_SESSION_CACHE);
 		return cache;
 	}
 
@@ -666,6 +677,8 @@ export class AcpClient {
 		if (!this.proc) return;
 		await this.request("session/close", { sessionId });
 		this.attachedSessions.delete(sessionId);
+		this.sessionCache.delete(sessionId);
+		this.pendingSystemPrompts.delete(sessionId);
 		this.invalidateSessionListCache();
 	}
 
@@ -793,11 +806,15 @@ export class AcpClient {
 		outcome: { readonly outcome: "selected"; readonly optionId: string } | { readonly outcome: "cancelled" },
 	): void {
 		if (!this.proc) return;
-		this.writeLine({
-			jsonrpc: "2.0",
-			id: rpcId,
-			result: { outcome },
-		});
+		try {
+			this.writeLine({
+				jsonrpc: "2.0",
+				id: rpcId,
+				result: { outcome },
+			});
+		} catch (err) {
+			console.warn("[acp] failed to send permission response:", err);
+		}
 	}
 
 	async shutdown(): Promise<void> {

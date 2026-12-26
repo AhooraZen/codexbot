@@ -26,6 +26,7 @@ import { renderProgressBar } from "../telegram/utils/formatter/persian";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
+import { setBounded } from "../utils/bounded-cache";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { BYPASS_MODE_ID } from "./permissions";
 import {
@@ -139,6 +140,17 @@ async function resolveExistingDirectory(rawPath: string, baseCwd: string): Promi
 
 function sanitizeFooterText(text: string): string {
 	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function sanitizeProxyUrl(raw: string): string {
+	try {
+		const parsed = new URL(raw);
+		parsed.username = "";
+		parsed.password = "";
+		return parsed.toString();
+	} catch {
+		return raw.replace(/\/\/[^/@\s]+@/, "//***@");
+	}
 }
 
 function formatDurationUptime(ms: number): string {
@@ -419,9 +431,10 @@ async function applyModelSelection(
 	modelVal: string,
 ): Promise<{ requestedEffort: string | null; appliedEffort: string | null }> {
 	const beforeCache = deps.acp.getSessionCache(session.sessionId);
-	const hasModelConfig = beforeCache?.configOptions.some((o) => o.id === "model");
+	const modelOpt = beforeCache?.configOptions.find((o) => o.id === "model");
+	const inConfigOpts = modelOpt?.options.some((o) => o.value === modelVal);
 	const currentEffort = findEffortConfigOption(beforeCache?.configOptions)?.currentValue ?? null;
-	if (hasModelConfig) {
+	if (inConfigOpts) {
 		await deps.acp.setConfigOption(session.sessionId, "model", modelVal);
 	} else {
 		await deps.acp.setModel(session.sessionId, modelVal);
@@ -449,7 +462,8 @@ async function buildModelView(
 		session.record.modelId,
 	);
 
-	modelOptionCache.set(
+	setBounded(
+		modelOptionCache,
 		key,
 		options.map((o) => o.value),
 	);
@@ -515,7 +529,8 @@ async function buildModelQueryView(
 	const session = await ensureChatSession(deps, chatId, threadId);
 	const cache = deps.acp.getSessionCache(session.sessionId);
 	const options = getModelOptions(cache);
-	modelOptionCache.set(
+	setBounded(
+		modelOptionCache,
 		key,
 		options.map((o) => o.value),
 	);
@@ -904,7 +919,7 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number) {
 		["Workspace", `\`${escapeCell(rec.cwd)}\``],
 		["Permissions", deps.config.acpSkipPermissions ? "skip-permissions" : "interactive"],
 		["Sandbox", deps.config.acpSandbox ? "✓ enabled" : "✗ disabled"],
-		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(deps.config.acpProxyUrl)}\`` : "direct"],
+		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(sanitizeProxyUrl(deps.config.acpProxyUrl))}\`` : "direct"],
 	];
 	const runtimeTable = [
 		"| Setting | Value |",
@@ -1023,7 +1038,7 @@ async function buildSessionsView(
 				)
 			: allSessions;
 		epoch = ++sessionCacheEpoch;
-		sessionPageCache.set(key, { sessions, filterQuery, epoch, cachedAt: Date.now() });
+		setBounded(sessionPageCache, key, { sessions, filterQuery, epoch, cachedAt: Date.now() });
 	}
 
 	const totalPages = Math.max(1, Math.ceil(sessions.length / SESSIONS_PER_PAGE));
@@ -1127,7 +1142,7 @@ async function getUndoPrompts(
 		return existing.prompts;
 	}
 	const prompts = readCodexSessionPrompts(sessionId, deps.config.codexHome);
-	undoPromptCache.set(key, { sessionId, prompts, cachedAt: Date.now() });
+	setBounded(undoPromptCache, key, { sessionId, prompts, cachedAt: Date.now() });
 	return prompts;
 }
 
@@ -1519,7 +1534,7 @@ export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<vo
 
 	const active = getActiveTurn(chatId, userId);
 	const aborted = abortActiveTurn(chatId, "user_stop", userId);
-	if (rec?.sessionId) {
+	if (rec?.sessionId && (aborted || active || chatId > 0)) {
 		deps.acp.cancel(rec.sessionId);
 		deps.permissions.cancelForSession(rec.sessionId);
 	}
@@ -2270,6 +2285,12 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				return;
 			}
 			if (data.startsWith("undo:confirm:")) {
+				if (getActiveTurn(chatId, ctx.from?.id)) {
+					await ctx
+						.answerCallbackQuery({ text: "Wait for active turn first", show_alert: true })
+						.catch(() => {});
+					return;
+				}
 				const globalIdx = Number.parseInt(data.slice("undo:confirm:".length), 10);
 				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 				const oldSid = rec.sessionId;
@@ -2282,7 +2303,18 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const rollbackCount = globalIdx + 1;
 				const keptCount = Math.max(0, prompts.length - rollbackCount);
 
-				await deps.acp.closeSession(oldSid).catch(() => {});
+				try {
+					await deps.acp.closeSession(oldSid);
+				} catch (err) {
+					console.warn(`[commands] closeSession(${oldSid}) failed before undo:`, err);
+					await ctx
+						.answerCallbackQuery({
+							text: `Cannot undo: failed to close session (${cleanErrorMessage(err, 48)})`,
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
 				const truncated = truncateCodexSessionToLine(oldSid, target.lineIndex, deps.config.codexHome);
 				sessionPageCache.delete(key);
 				undoPromptCache.delete(key);
@@ -2290,25 +2322,32 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				let activeSid = oldSid;
 				let rewoundInPlace = false;
 				let rewoundCtxLine = "";
+				let resumeError: string | undefined;
 				if (truncated.ok && truncated.remainingLines > 0) {
-					await resumeChatSession({
-						deps,
-						chatId,
-						threadId,
-						sessionId: oldSid,
-						cwd: rec.cwd,
-						title: rec.title,
-					});
-					rewoundInPlace = true;
-					const measured = measureCodexSessionContextUsage(oldSid, deps.config.codexHome);
-					if (measured && !measured.compactedAfterLastTokenCount) {
-						deps.acp.setCachedUsage(oldSid, { used: measured.used, size: measured.size });
-						const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
-						rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
-					} else {
-						deps.acp.setCachedUsage(oldSid, undefined);
+					try {
+						await resumeChatSession({
+							deps,
+							chatId,
+							threadId,
+							sessionId: oldSid,
+							cwd: rec.cwd,
+							title: rec.title,
+						});
+						rewoundInPlace = true;
+						const measured = measureCodexSessionContextUsage(oldSid, deps.config.codexHome);
+						if (measured && !measured.compactedAfterLastTokenCount) {
+							deps.acp.setCachedUsage(oldSid, { used: measured.used, size: measured.size });
+							const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
+							rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
+						} else {
+							deps.acp.setCachedUsage(oldSid, undefined);
+						}
+					} catch (err) {
+						console.warn(`[commands] resumeChatSession(${oldSid}) failed after undo:`, err);
+						resumeError = cleanErrorMessage(err, 80);
 					}
-				} else {
+				}
+				if (!rewoundInPlace) {
 					const fresh = await startFreshChatSession({
 						deps,
 						chatId,
@@ -2322,9 +2361,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
 				const asideText = rewoundInPlace
 					? `◈ Rewound in place — kept **${keptCount}** earlier prompt${keptCount === 1 ? "" : "s"}, wiped **${truncated.deletedLines}** rollout line${truncated.deletedLines === 1 ? "" : "s"}.`
-					: truncated.ok
-						? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
-						: `⚠\uFE0E Could not rewind rollout file (${escapeCell(truncated.error ?? "unavailable")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
+					: resumeError
+						? `⚠\uFE0E Rewound file but failed to resume session (${escapeCell(resumeError)}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`
+						: truncated.ok
+							? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
+							: `⚠\uFE0E Could not rewind rollout file (${escapeCell(truncated.error ?? "unavailable")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
 
 				const md = [
 					"### ✓ Conversation Rewound",
@@ -2451,7 +2492,9 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 						(m) => m.id === "agent-full-access" || m.id === "auto",
 					)?.id;
 					if (backendBypass) {
-						await deps.acp.setMode(session.sessionId, backendBypass).catch(() => {});
+						await deps.acp.setMode(session.sessionId, backendBypass).catch((err) => {
+							console.warn("[commands] failed to set bypass mode:", err);
+						});
 					}
 					deps.permissions.setAutoApprove?.(session.sessionId, true);
 				} else {

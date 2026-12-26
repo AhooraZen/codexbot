@@ -118,9 +118,10 @@ export async function fetchPublicUrl(
 	if (isPrivateOrLoopbackHost(parsed.hostname)) {
 		throw new Error(`Blocked private/loopback host: ${parsed.hostname}`);
 	}
-	const { timeoutMs = 5000, signal, ...rest } = init ?? {};
+	const { timeoutMs = 5000, signal, redirect = "manual", ...rest } = init ?? {};
 	return fetch(url, {
 		...rest,
+		redirect,
 		signal: signal ?? AbortSignal.timeout(timeoutMs),
 	});
 }
