@@ -6,10 +6,13 @@ import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { redactSensitiveSecrets } from "../utils/secret-redactor";
 
+export const BYPASS_MODE_ID = "bypass";
+
 interface SessionTarget {
 	readonly chatId: number;
 	readonly threadId?: number;
 	readonly userId?: number;
+	readonly autoApprove?: boolean;
 }
 
 interface PendingPermission {
@@ -22,10 +25,6 @@ interface PendingPermission {
 }
 
 const PERMISSION_TTL_MS = 5 * 60_000;
-
-function sanitizeFooterText(text: string): string {
-	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
-}
 
 function isDenyOption(opt: AcpPermissionOption): boolean {
 	const kind = (opt.kind ?? opt.optionId).toLowerCase();
@@ -57,6 +56,21 @@ function formatArgsPreview(raw: unknown): string {
 	return redacted.length > 900 ? `${redacted.slice(0, 900)}\n…` : redacted;
 }
 
+function pickAutoApproveOption(options: readonly AcpPermissionOption[]): AcpPermissionOption | undefined {
+	if (options.length === 0) return undefined;
+	const always = options.find((o) => {
+		const k = (o.kind ?? o.optionId).toLowerCase();
+		return !isDenyOption(o) && k.includes("always");
+	});
+	if (always) return always;
+	const once = options.find((o) => {
+		const k = (o.kind ?? o.optionId).toLowerCase();
+		return !isDenyOption(o) && (k.includes("allow") || k.includes("once"));
+	});
+	if (once) return once;
+	return options.find((o) => !isDenyOption(o)) ?? options[0];
+}
+
 /** Routes ACP `session/request_permission` prompts to Telegram inline keyboards. */
 export class PermissionBroker {
 	private readonly acp: AcpClient;
@@ -75,6 +89,13 @@ export class PermissionBroker {
 		this.sessionTargets.set(sessionId, target);
 	}
 
+	setAutoApprove(sessionId: string, enabled: boolean): void {
+		const existing = this.sessionTargets.get(sessionId);
+		if (existing) {
+			this.sessionTargets.set(sessionId, { ...existing, autoApprove: enabled });
+		}
+	}
+
 	unbindSession(sessionId: string): void {
 		this.sessionTargets.delete(sessionId);
 	}
@@ -87,6 +108,18 @@ export class PermissionBroker {
 		}
 		if (req.options.length === 0) {
 			this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
+			return;
+		}
+		if (target.autoApprove) {
+			const chosen = pickAutoApproveOption(req.options);
+			if (chosen) {
+				this.acp.respondPermission(req.rpcId, {
+					outcome: "selected",
+					optionId: chosen.optionId,
+				});
+			} else {
+				this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
+			}
 			return;
 		}
 
@@ -223,16 +256,11 @@ export class PermissionBroker {
 		});
 
 		const decisionMark = isDenyOption(chosen) ? "✗" : "✓";
-		const ack = ctx.answerCallbackQuery({ text: chosen.name }).catch(() => {});
+		const ack = ctx.answerCallbackQuery({ text: `${decisionMark} ${chosen.name}` }).catch(() => {});
 		if (entry.messageId) {
-			const updated = `${entry.summaryMarkdown}\n\n<footer>${decisionMark} Decision: ==${sanitizeFooterText(chosen.name)}==</footer>`;
 			await Promise.all([
 				ack,
-				editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
-					threadId: entry.target.threadId,
-					noCollapse: true,
-					other: { reply_markup: { inline_keyboard: [] } },
-				}).catch(() => {}),
+				this.api.deleteMessage(entry.target.chatId, entry.messageId).catch(() => {}),
 			]);
 		} else {
 			await ack;

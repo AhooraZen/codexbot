@@ -2,11 +2,17 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
+import {
+	type CodexPromptEntry,
+	readCodexSessionPrompts,
+	truncateCodexSessionToLine,
+} from "../acp/sessions";
 import type { AcpSessionSummary } from "../acp/types";
 import {
 	CODEX_DEFAULT_CONTEXT_LIMIT,
 	fetchCodexEnvironment,
 	formatTokenCount,
+	measureCodexSessionContextUsage,
 	resolveContextUsage,
 } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
@@ -21,12 +27,14 @@ import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
+import { BYPASS_MODE_ID } from "./permissions";
 import {
 	type ActiveSessionHandle,
 	applyPersistedSettings,
 	applyThoughtLevelWithFallback,
 	type BotDeps,
 	ensureChatSession,
+	findEffortConfigOption,
 	formatModelWithEffort,
 	resumeChatSession,
 	runTurn,
@@ -35,9 +43,11 @@ import {
 
 export const BOT_MENU_COMMANDS = [
 	{ command: "start", description: "Dashboard & help" },
+	{ command: "context", description: "Measure current context tokens" },
 	{ command: "usage", description: "Session context & token usage" },
 	{ command: "new", description: "New Codex session" },
 	{ command: "sessions", description: "Browse, search & resume sessions" },
+	{ command: "undo", description: "Undo conversation to an earlier prompt" },
 	{ command: "model", description: "Switch model" },
 	{ command: "effort", description: "Switch thinking level" },
 	{ command: "mode", description: "Switch execution mode" },
@@ -56,9 +66,12 @@ export const BOT_MENU_COMMANDS = [
 export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"start",
 	"help",
+	"context",
+	"ctx",
 	"usage",
 	"new",
 	"sessions",
+	"undo",
 	"resume",
 	"fork",
 	"model",
@@ -86,11 +99,20 @@ interface SessionPageCacheEntry {
 	readonly cachedAt: number;
 }
 
+interface UndoCacheEntry {
+	readonly sessionId: string;
+	readonly prompts: readonly CodexPromptEntry[];
+	readonly cachedAt: number;
+}
+
 const SESSION_PAGE_CACHE_TTL_MS = 15_000;
+const UNDO_CACHE_TTL_MS = 60_000;
+const UNDO_PER_PAGE = 5;
 
 const SESSIONS_PER_PAGE = 6;
 const COMMANDS_PER_PAGE = 14;
 const sessionPageCache = new Map<string, SessionPageCacheEntry>();
+const undoPromptCache = new Map<string, UndoCacheEntry>();
 const modelOptionCache = new Map<string, readonly string[]>();
 let sessionCacheEpoch = 0;
 
@@ -219,7 +241,7 @@ async function buildDashboardView(
 	}
 
 	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
 	const modelLabel =
 		modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
 		cache?.models?.currentModelId ??
@@ -229,7 +251,10 @@ async function buildDashboardView(
 		effortOpt?.options.find((o) => o.value === effortOpt.currentValue)?.name ??
 		rec.thoughtLevel ??
 		"default";
-	const modeLabel = cache?.modes?.currentModeId ?? rec.modeId ?? "default";
+	const modeLabel =
+		rec.modeId === BYPASS_MODE_ID
+			? BYPASS_MODE_ID
+			: (cache?.modes?.currentModeId ?? rec.modeId ?? "default");
 
 	const hasLiveUsage = Boolean(cache?.usage);
 	const ctxUsage = hasLiveUsage ? resolveContextUsage(cache?.usage) : undefined;
@@ -288,16 +313,18 @@ async function buildDashboardView(
 			{ text: "Mode", data: "menu:mode" },
 		],
 		[
+			{ text: "Context", data: "menu:context" },
 			{ text: "Usage", data: "menu:usage" },
 			{ text: "Compact", data: "menu:compact" },
 			{ text: "Sessions", data: "menu:sessions" },
-			{ text: "New Session", data: "sess:new", style: "success" },
 		],
 		[
 			{ text: "Env", data: "menu:env" },
 			{ text: "Commands", data: "menu:commands" },
-			{ text: "Refresh", data: "menu:status" },
+			{ text: "Undo", data: "menu:undo" },
+			{ text: "New Session", data: "sess:new", style: "success" },
 		],
+		[{ text: "Refresh", data: "menu:status" }],
 		...(rec.sessionId
 			? [
 					[
@@ -350,8 +377,10 @@ function getModelOptions(
 function getEffortOptions(
 	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
 ): Array<{ value: string; name: string }> {
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
-	return effortOpt ? effortOpt.options : [...DEFAULT_EFFORT_OPTIONS];
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
+	if (effortOpt) return effortOpt.options;
+	if (cache?.configOptions && cache.configOptions.length > 0) return [];
+	return [...DEFAULT_EFFORT_OPTIONS];
 }
 
 function resolveCurrentModelInfo(
@@ -391,8 +420,7 @@ async function applyModelSelection(
 ): Promise<{ requestedEffort: string | null; appliedEffort: string | null }> {
 	const beforeCache = deps.acp.getSessionCache(session.sessionId);
 	const hasModelConfig = beforeCache?.configOptions.some((o) => o.id === "model");
-	const currentEffort =
-		beforeCache?.configOptions.find((o) => o.id === "thought_level")?.currentValue ?? null;
+	const currentEffort = findEffortConfigOption(beforeCache?.configOptions)?.currentValue ?? null;
 	if (hasModelConfig) {
 		await deps.acp.setConfigOption(session.sessionId, "model", modelVal);
 	} else {
@@ -426,7 +454,7 @@ async function buildModelView(
 		options.map((o) => o.value),
 	);
 
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
 	const effortOptions = getEffortOptions(cache);
 	const currentEffort = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
 
@@ -566,7 +594,7 @@ async function buildModelQueryView(
 	const updatedCache = deps.acp.getSessionCache(session.sessionId);
 	const effortOptions = getEffortOptions(updatedCache);
 	const activeEffortVal =
-		updatedCache?.configOptions.find((o) => o.id === "thought_level")?.currentValue ??
+		findEffortConfigOption(updatedCache?.configOptions)?.currentValue ??
 		appliedEffort ??
 		requestedEffort ??
 		"";
@@ -623,7 +651,7 @@ async function buildEffortView(
 ) {
 	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
 	const options = getEffortOptions(cache);
 	const { label: modelLabel } = resolveCurrentModelInfo(cache, session.record.modelId);
 	const current = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
@@ -663,14 +691,15 @@ async function buildEffortSetView(
 	const key = chatKey(chatId, threadId);
 	const session = await ensureChatSession(deps, chatId, threadId);
 	const cache = deps.acp.getSessionCache(session.sessionId);
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
+	const effortConfigId = effortOpt?.id ?? "thought_level";
 	const options = getEffortOptions(cache);
 	const { label: modelLabel } = resolveCurrentModelInfo(cache, session.record.modelId);
 	const current = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
 	const currentLabel = options.find((o) => o.value === current)?.name ?? formatEffortDisplayName(current);
 	const requestedLabel = formatEffortDisplayName(requestedRaw);
 
-	if (options.length === 0) {
+	if (!effortOpt || options.length === 0) {
 		const md = [
 			"### ✗ Effort Not Configurable",
 			"",
@@ -718,13 +747,13 @@ async function buildEffortSetView(
 		return { md };
 	}
 
-	await deps.acp.setConfigOption(session.sessionId, "thought_level", matched.value);
+	await deps.acp.setConfigOption(session.sessionId, effortConfigId, matched.value);
 	deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: matched.value });
 	const updatedCache = deps.acp.getSessionCache(session.sessionId);
 	const activeLabel =
-		updatedCache?.configOptions
-			.find((o) => o.id === "thought_level")
-			?.options.find((o) => o.value === matched.value)?.name ?? matched.name;
+		findEffortConfigOption(updatedCache?.configOptions)?.options.find(
+			(o) => o.value === matched.value,
+		)?.name ?? matched.name;
 	const row: RichBtnSpec[] = options.map((opt) => ({
 		text: opt.value === matched.value ? `✓ ${opt.name}` : opt.name,
 		data: `effort:set:${opt.value}`,
@@ -761,13 +790,26 @@ async function buildModeView(
 ) {
 	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
-	const modes = cache?.modes?.availableModes ?? [
+	const baseModes = cache?.modes?.availableModes ?? [
 		{ id: "default", name: "Default", description: "Ask before edits and commands." },
 		{ id: "accept-edits", name: "Accept edits", description: "Auto-approve workspace edits." },
 		{ id: "auto", name: "Auto", description: "Auto-approve edits and safe commands." },
 		{ id: "plan", name: "Plan", description: "Plan before executing." },
 	];
-	const current = cache?.modes?.currentModeId ?? "default";
+	const modes = baseModes.some((m) => m.id === BYPASS_MODE_ID)
+		? baseModes
+		: [
+				...baseModes,
+				{
+					id: BYPASS_MODE_ID,
+					name: "Bypass (No Ask)",
+					description: "Auto-approve every permission request without asking.",
+				},
+			];
+	const current =
+		session.record.modeId === BYPASS_MODE_ID
+			? BYPASS_MODE_ID
+			: (cache?.modes?.currentModeId ?? session.record.modeId ?? "default");
 	const rows: RichBtnSpec[][] = [];
 	for (let i = 0; i < modes.length; i += 2) {
 		rows.push(
@@ -1063,6 +1105,309 @@ export async function handleStatusCommand(ctx: Context, deps: BotDeps): Promise<
 	await dispatchRichReply(ctx, dash.md, { noCollapse: true });
 }
 
+function clipInlineText(text: string, maxLen: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	if (clean.length <= maxLen) return clean;
+	return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+async function getUndoPrompts(
+	deps: BotDeps,
+	key: string,
+	sessionId: string,
+	reuseCache: boolean,
+): Promise<readonly CodexPromptEntry[]> {
+	const existing = undoPromptCache.get(key);
+	if (
+		reuseCache &&
+		existing &&
+		existing.sessionId === sessionId &&
+		Date.now() - existing.cachedAt < UNDO_CACHE_TTL_MS
+	) {
+		return existing.prompts;
+	}
+	const prompts = readCodexSessionPrompts(sessionId, deps.config.codexHome);
+	undoPromptCache.set(key, { sessionId, prompts, cachedAt: Date.now() });
+	return prompts;
+}
+
+async function buildUndoView(
+	deps: BotDeps,
+	chatId: number,
+	threadId: number | undefined,
+	page: number,
+	reuseCache = false,
+): Promise<{ md: string }> {
+	const key = chatKey(chatId, threadId);
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const prompts = await getUndoPrompts(deps, key, session.sessionId, reuseCache);
+
+	if (prompts.length === 0) {
+		const md = [
+			"### ↩ Undo History",
+			"",
+			"<aside>ℹ\uFE0E No local Codex rollout prompts found for this session yet.<cite>codexbot</cite></aside>",
+			"",
+			"<footer>You can still start fresh with ==/new== or branch with ==/fork==</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "New Session", data: "sess:new", style: "success" },
+					{ text: "← Back", data: "menu:status" },
+				],
+			]),
+		].join("\n");
+		return { md };
+	}
+
+	const totalPages = Math.max(1, Math.ceil(prompts.length / UNDO_PER_PAGE));
+	const safePage = Math.max(0, Math.min(page, totalPages - 1));
+	const start = safePage * UNDO_PER_PAGE;
+	const slice = prompts.slice(start, start + UNDO_PER_PAGE);
+
+	const tableRows = slice.map((p, idx) => {
+		const num = start + idx + 1;
+		const badge = num === 1 ? `==● ${num}==` : `**${num}**`;
+		const snippet = escapeCell(clipInlineText(p.text, 44));
+		const when = formatIsoTimestampTag(p.createdAt);
+		return `| ${badge} | ${snippet} | ${when} |`;
+	});
+
+	const btnRows: RichBtnSpec[][] = slice.map((p, idx) => {
+		const globalIdx = start + idx;
+		const num = globalIdx + 1;
+		const label = `${num === 1 ? "●" : "↩"} ${num}. ${clipInlineText(p.text, 28)}`;
+		return [
+			{
+				text: label,
+				data: `undo:pick:${globalIdx}`,
+				...(num === 1 ? { style: "primary" as const } : {}),
+			},
+		];
+	});
+
+	if (totalPages > 1) {
+		const nav: RichBtnSpec[] = [];
+		if (safePage > 0) nav.push({ text: "← Prev", data: `undo:page:${safePage - 1}` });
+		nav.push({ text: `${safePage + 1}/${totalPages}`, data: "undo:noop" });
+		if (safePage < totalPages - 1) nav.push({ text: "Next →", data: `undo:page:${safePage + 1}` });
+		btnRows.push(nav);
+	}
+	btnRows.push([
+		{ text: "↻ Refresh", data: `undo:refresh:${safePage}`, style: "success" },
+		{ text: "← Back", data: "menu:status" },
+	]);
+
+	const md = [
+		"## ↩ Undo Conversation",
+		"",
+		`<aside>◈ Pick a prompt to roll back to · **${prompts.length}** prompts total · showing **${start + 1}–${start + slice.length}**<cite>${escapeCell(session.sessionId.slice(0, 8))}</cite></aside>`,
+		"",
+		"| # | Prompt | When |",
+		"|--:|:-------|:-----|",
+		...tableRows,
+		"",
+		`<footer>Page ${safePage + 1} of ${totalPages} · newest first · ==1 tap to preview before undoing==</footer>`,
+		"",
+		renderButtonRows(btnRows),
+	].join("\n");
+	return { md };
+}
+
+function buildUndoConfirmView(
+	prompts: readonly CodexPromptEntry[],
+	globalIdx: number,
+): { md: string } {
+	const entry = prompts[globalIdx];
+	if (!entry) {
+		return {
+			md: [
+				"### ⚠\uFE0E Prompt Expired",
+				"",
+				"<aside>Refresh `/undo` to reload the prompt list.</aside>",
+				"",
+				renderButtonRows([[{ text: "↻ Refresh", data: "undo:refresh:0", style: "primary" }]]),
+			].join("\n"),
+		};
+	}
+	const page = Math.floor(globalIdx / UNDO_PER_PAGE);
+	const rollbackCount = globalIdx + 1;
+	const keptCount = Math.max(0, prompts.length - rollbackCount);
+	const preview = escapeCell(clipInlineText(entry.text, 280));
+	const copyVal = entry.text.length <= 250 ? entry.text : entry.text.slice(0, 250);
+	const when = formatIsoTimestampTag(entry.createdAt);
+
+	const md = [
+		"### ↩ Confirm Undo",
+		"",
+		`<aside>⚠\uFE0E Removes **#${rollbackCount}** and everything after it (**${rollbackCount}** prompt${rollbackCount === 1 ? "" : "s"} removed · **${keptCount}** earlier kept).<cite>${when}</cite></aside>`,
+		"",
+		`> ${preview}`,
+		"",
+		"<footer>Rewinds the Codex rollout JSONL in place · copy button included for ==instant edit & resend==</footer>",
+		"",
+		renderButtonRows([
+			[{ text: `↩ Undo from #${rollbackCount}`, data: `undo:confirm:${globalIdx}`, style: "danger" }],
+			[
+				{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "success" },
+				{ text: "← Cancel", data: `undo:page:${page}` },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
+async function probeContextUsage(params: {
+	deps: BotDeps;
+	chatId: number;
+	threadId?: number;
+	sessionId: string;
+	cwd: string;
+	title?: string | null;
+}): Promise<{ usage: { used: number; size: number } } | undefined> {
+	const { deps, sessionId } = params;
+	let probeUsage: { used: number; size: number } | undefined;
+	let cancelled = false;
+	const unsub = deps.acp.onSessionUpdate(sessionId, (update) => {
+		if (update.sessionUpdate === "usage_update" && update.used > 0) {
+			probeUsage = { used: update.used, size: update.size };
+			if (!cancelled) {
+				cancelled = true;
+				deps.acp.cancel(sessionId);
+			}
+		}
+	});
+	try {
+		await deps.acp.prompt(sessionId, [{ type: "text", text: "." }]);
+	} catch {
+		// Expected if cancel interrupts after usage_update arrives.
+	} finally {
+		unsub();
+	}
+	const measured = measureCodexSessionContextUsage(sessionId, deps.config.codexHome);
+	const resolved =
+		probeUsage ??
+		(measured && !measured.compactedAfterLastTokenCount
+			? { used: measured.used, size: measured.size }
+			: undefined);
+	deps.acp.setCachedUsage(sessionId, resolved);
+	return resolved ? { usage: resolved } : undefined;
+}
+
+/** Build an on-demand context token measurement card from live cache + local Codex rollout JSONL. */
+export async function buildContextView(deps: BotDeps, chatId: number, threadId?: number) {
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+	const buttons: RichBtnSpec[][] = [
+		[
+			{ text: "Re-measure", data: "menu:context", style: "primary" },
+			{ text: "Compact", data: "menu:compact" },
+			{ text: "Status", data: "menu:status" },
+		],
+	];
+
+	if (!rec.sessionId) {
+		return {
+			md: [
+				"## ◈ Context Usage",
+				"",
+				`<aside>○ No active session yet — context starts at 0/${formatTokenCount(CODEX_DEFAULT_CONTEXT_LIMIT)} on first prompt.<cite>codexbot</cite></aside>`,
+				"",
+				renderButtonRows(buttons),
+			].join("\n"),
+		};
+	}
+
+	const sidShort = rec.sessionId.slice(0, 8);
+	const measured = measureCodexSessionContextUsage(rec.sessionId, deps.config.codexHome);
+	const cached = deps.acp.getSessionCache(rec.sessionId)?.usage;
+
+	if (!measured) {
+		if (!cached || cached.used <= 0) {
+			buttons[0]?.unshift({ text: "Probe Context", data: "ctx:probe", style: "success" });
+		}
+		const fallback = cached ? resolveContextUsage(cached) : undefined;
+		const bar = fallback
+			? renderProgressBar(fallback.limit > 0 ? Math.min(1, fallback.used / fallback.limit) : 0, 12)
+			: "";
+		const rows = fallback
+			? [
+					"| Metric | Value |",
+					"|:-------|:------|",
+					`| **Session** | \`${escapeCell(sidShort)}\` |`,
+					`| **Context** | \`${bar}\` **${fallback.ratioText}** (${fallback.pctText}) |`,
+					"| **Source** | live `usage_update` cache |",
+				]
+			: [];
+		const aside = fallback
+			? `<aside>● Live cached telemetry: **${fallback.ratioText}** (${fallback.pctText}).<cite>${escapeCell(sidShort)}</cite></aside>`
+			: `<aside>ℹ\uFE0E No context telemetry recorded yet for \`${escapeCell(sidShort)}\`. Tap **Probe Context** or send a prompt.<cite>codexbot</cite></aside>`;
+		return {
+			md: [
+				"## ◈ Context Usage",
+				"",
+				aside,
+				...(rows.length > 0 ? ["", ...rows] : []),
+				"",
+				`<footer>Session ==${sanitizeFooterText(sidShort)}== · Codex ACP</footer>`,
+				"",
+				renderButtonRows(buttons),
+			].join("\n"),
+		};
+	}
+
+	const summary = resolveContextUsage({ used: measured.used, size: measured.size });
+	const bar = renderProgressBar(summary.limit > 0 ? Math.min(1, summary.used / summary.limit) : 0, 12);
+
+	if (!measured.compactedAfterLastTokenCount) {
+		deps.acp.setCachedUsage(rec.sessionId, { used: measured.used, size: measured.size });
+	} else {
+		buttons[0]?.unshift({ text: "Probe Context", data: "ctx:probe", style: "success" });
+	}
+
+	const asideLine = measured.compactedAfterLastTokenCount
+		? `<aside>◐ Compaction ran after last \`token_count\` (pre-compact: **${summary.ratioText}**, ${summary.pctText}). Tap **Probe Context** to refresh.<cite>${escapeCell(sidShort)}</cite></aside>`
+		: `<aside>✓ Measured from local Codex rollout JSONL: **${summary.ratioText}** (${summary.pctText}) — zero turns spent.<cite>${escapeCell(sidShort)}</cite></aside>`;
+
+	const rows = [
+		["Session", `\`${escapeCell(sidShort)}\``],
+		[
+			measured.compactedAfterLastTokenCount ? "Pre-compact" : "Context",
+			`\`${bar}\` **${summary.ratioText}** (${summary.pctText})`,
+		],
+		["Input", `${formatTokenCount(measured.inputTokens)} tok`],
+		["Cached input", `${formatTokenCount(measured.cachedInputTokens)} tok`],
+		["Last output", `${formatTokenCount(measured.outputTokens)} tok`],
+		...(measured.reasoningTokens > 0
+			? [["Reasoning", `${formatTokenCount(measured.reasoningTokens)} tok`] as [string, string]]
+			: []),
+		["Source", "`rollout.jsonl` (`token_count`)"],
+	];
+
+	const md = [
+		"## ◈ Context Usage",
+		"",
+		asideLine,
+		"",
+		"| Metric | Value |",
+		"|:-------|:------|",
+		...rows.map(([k, v]) => `| **${k}** | ${v} |`),
+		"",
+		`<footer>Session ==${sanitizeFooterText(sidShort)}== · re-measured without new turn</footer>`,
+		"",
+		renderButtonRows(buttons),
+	].join("\n");
+	return { md };
+}
+
+/** Handle `/context` (`/ctx`) immediately without blocking behind an active turn. */
+export async function handleContextCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const view = await buildContextView(deps, chatId, getThreadId(ctx));
+	await dispatchRichReply(ctx, view.md, { noCollapse: true });
+}
+
 /** Handle `/usage` immediately without blocking behind an active turn. */
 export async function handleUsageCommand(ctx: Context, deps: BotDeps): Promise<void> {
 	const chatId = ctx.chat?.id;
@@ -1197,10 +1542,12 @@ function buildStartView(): { md: string } {
 		"<details open><summary>Commands & Capabilities</summary>",
 		"",
 		"- `/status` — live session, model, effort & context usage",
+		"- `/context` (`/ctx`) — measure session context tokens",
 		"- `/compact` — compact active session context",
 		"- `/usage` — live session token & context usage",
 		"- `/new [cwd]` — new session (optional directory)",
 		"- `/sessions [page|query]` — browse, search & resume sessions",
+		"- `/undo [page]` — rewind conversation to an earlier prompt",
 		"- `/resume <id-prefix>` · `/fork` — resume or fork session",
 		"- `/model` · `/effort` · `/mode` — switch model, thinking, mode",
 		"- `/cwd [path]` (`cd`) · `/add_dir <path>` · `/dirs [clear]` — workspace dirs",
@@ -1392,6 +1739,10 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 
 	bot.command("status", async (ctx) => {
 		await handleStatusCommand(ctx, deps);
+	});
+
+	bot.command(["context", "ctx"], async (ctx) => {
+		await handleContextCommand(ctx, deps);
 	});
 
 	bot.command("usage", async (ctx) => {
@@ -1654,6 +2005,14 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		);
 	});
 
+	bot.command("undo", async (ctx) => {
+		const rawArg = getCommandArgs(ctx).trim();
+		const pageArg = /^\d+$/.test(rawArg) ? Number.parseInt(rawArg, 10) : 1;
+		const page = Number.isInteger(pageArg) && pageArg > 0 ? pageArg - 1 : 0;
+		const view = await buildUndoView(deps, ctx.chat.id, getThreadId(ctx), page, false);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
 	bot.command("sessions", async (ctx) => {
 		const rawArg = getCommandArgs(ctx).trim();
 		const isNumeric = /^\d+$/.test(rawArg);
@@ -1800,6 +2159,35 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true })]);
 				return;
 			}
+			if (data === "menu:context") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildContextView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "ctx:probe") {
+				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				if (!rec.sessionId) {
+					await ctx.answerCallbackQuery({ text: "No active session" }).catch(() => {});
+					return;
+				}
+				if (getActiveTurn(chatId, ctx.from?.id)) {
+					await ctx.answerCallbackQuery({ text: "Wait for active turn first", show_alert: true }).catch(() => {});
+					return;
+				}
+				await ctx.answerCallbackQuery({ text: "Probing context..." }).catch(() => {});
+				await probeContextUsage({
+					deps,
+					chatId,
+					threadId,
+					sessionId: rec.sessionId,
+					cwd: rec.cwd,
+					title: rec.title,
+				});
+				const view = await buildContextView(deps, chatId, threadId);
+				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				return;
+			}
 			if (data === "menu:usage") {
 				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildUsageView(deps, chatId, threadId);
@@ -1850,6 +2238,133 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
+			if (data === "menu:undo") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildUndoView(deps, chatId, threadId, 0, false);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "undo:noop") {
+				await ctx.answerCallbackQuery().catch(() => {});
+				return;
+			}
+			if (data.startsWith("undo:page:") || data.startsWith("undo:refresh:")) {
+				const isRefresh = data.startsWith("undo:refresh:");
+				const page =
+					Number.parseInt(data.slice(isRefresh ? "undo:refresh:".length : "undo:page:".length), 10) ||
+					0;
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildUndoView(deps, chatId, threadId, page, !isRefresh);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data.startsWith("undo:pick:")) {
+				const globalIdx = Number.parseInt(data.slice("undo:pick:".length), 10);
+				const session = await ensureChatSession(deps, chatId, threadId);
+				const prompts = await getUndoPrompts(deps, key, session.sessionId, true);
+				const confirm = buildUndoConfirmView(prompts, globalIdx);
+				await Promise.all([
+					ctx.answerCallbackQuery().catch(() => {}),
+					dispatchRichEdit(ctx, msgId, confirm.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("undo:confirm:")) {
+				const globalIdx = Number.parseInt(data.slice("undo:confirm:".length), 10);
+				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				const oldSid = rec.sessionId;
+				const prompts = oldSid ? await getUndoPrompts(deps, key, oldSid, true) : [];
+				const target = prompts[globalIdx];
+				if (!target || !oldSid) {
+					await ctx.answerCallbackQuery({ text: "Prompt list expired, refresh /undo" }).catch(() => {});
+					return;
+				}
+				const rollbackCount = globalIdx + 1;
+				const keptCount = Math.max(0, prompts.length - rollbackCount);
+
+				await deps.acp.closeSession(oldSid).catch(() => {});
+				const truncated = truncateCodexSessionToLine(oldSid, target.lineIndex, deps.config.codexHome);
+				sessionPageCache.delete(key);
+				undoPromptCache.delete(key);
+
+				let activeSid = oldSid;
+				let rewoundInPlace = false;
+				let rewoundCtxLine = "";
+				if (truncated.ok && truncated.remainingLines > 0) {
+					await resumeChatSession({
+						deps,
+						chatId,
+						threadId,
+						sessionId: oldSid,
+						cwd: rec.cwd,
+						title: rec.title,
+					});
+					rewoundInPlace = true;
+					const measured = measureCodexSessionContextUsage(oldSid, deps.config.codexHome);
+					if (measured && !measured.compactedAfterLastTokenCount) {
+						deps.acp.setCachedUsage(oldSid, { used: measured.used, size: measured.size });
+						const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
+						rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
+					} else {
+						deps.acp.setCachedUsage(oldSid, undefined);
+					}
+				} else {
+					const fresh = await startFreshChatSession({
+						deps,
+						chatId,
+						threadId,
+						cwd: rec.cwd,
+						additionalDirs: rec.additionalDirs,
+					});
+					activeSid = fresh.sessionId;
+				}
+
+				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
+				const asideText = rewoundInPlace
+					? `◈ Rewound in place — kept **${keptCount}** earlier prompt${keptCount === 1 ? "" : "s"}, wiped **${truncated.deletedLines}** rollout line${truncated.deletedLines === 1 ? "" : "s"}.`
+					: truncated.ok
+						? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
+						: `⚠\uFE0E Could not rewind rollout file (${escapeCell(truncated.error ?? "unavailable")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
+
+				const md = [
+					"### ✓ Conversation Rewound",
+					"",
+					`<aside>${asideText}<cite>${escapeCell(activeSid.slice(0, 8))}</cite></aside>`,
+					"",
+					"| Field | Value |",
+					"|:------|:------|",
+					`| **Session** | \`${escapeCell(activeSid.slice(0, 8))}\` |`,
+					`| **Prompts removed** | **${rollbackCount}** |`,
+					`| **Prompts kept** | **${rewoundInPlace ? keptCount : 0}** |`,
+					...(truncated.ok ? [`| **Lines remaining** | \`${truncated.remainingLines}\` |`] : []),
+					...(rewoundCtxLine ? [rewoundCtxLine] : []),
+					"",
+					`<details><summary>≡ Undone prompt (#${rollbackCount})</summary>`,
+					"",
+					target.text,
+					"",
+					"</details>",
+					"",
+					"<footer>Tap Copy Prompt to edit & resend · ==earlier context preserved==</footer>",
+					"",
+					renderButtonRows([
+						[{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "primary" }],
+						[
+							{ text: "↩ Undo More", data: "menu:undo" },
+							{ text: "Status", data: "menu:status", style: "success" },
+						],
+					]),
+				].join("\n");
+				await Promise.all([
+					ctx
+						.answerCallbackQuery({
+							text: rewoundInPlace ? `Rewound to line ${target.lineIndex}` : `Undone #${rollbackCount}`,
+						})
+						.catch(() => {}),
+					dispatchRichEdit(ctx, msgId, md, { noCollapse: true }),
+				]);
+				return;
+			}
 			if (data === "menu:sessions") {
 				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildSessionsView(deps, chatId, threadId, 0, undefined, false);
@@ -1882,7 +2397,19 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("model:effort:")) {
 				const level = data.slice("model:effort:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				const effortOpt = findEffortConfigOption(
+					deps.acp.getSessionCache(session.sessionId)?.configOptions,
+				);
+				if (!effortOpt) {
+					await ctx
+						.answerCallbackQuery({
+							text: "Effort not configurable for this model",
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
+				await deps.acp.setConfigOption(session.sessionId, effortOpt.id, level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
 				const view = await buildModelView(deps, chatId, threadId, session);
 				await Promise.all([
@@ -1894,7 +2421,19 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("effort:set:")) {
 				const level = data.slice("effort:set:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				const effortOpt = findEffortConfigOption(
+					deps.acp.getSessionCache(session.sessionId)?.configOptions,
+				);
+				if (!effortOpt) {
+					await ctx
+						.answerCallbackQuery({
+							text: "Effort not configurable for this model",
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
+				await deps.acp.setConfigOption(session.sessionId, effortOpt.id, level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
 				const view = await buildEffortView(deps, chatId, threadId, session);
 				await Promise.all([
@@ -1906,9 +2445,25 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("mode:set:")) {
 				const modeId = data.slice("mode:set:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setMode(session.sessionId, modeId);
+				if (modeId === BYPASS_MODE_ID) {
+					const cache = deps.acp.getSessionCache(session.sessionId);
+					const backendBypass = cache?.modes?.availableModes.find(
+						(m) => m.id === "agent-full-access" || m.id === "auto",
+					)?.id;
+					if (backendBypass) {
+						await deps.acp.setMode(session.sessionId, backendBypass).catch(() => {});
+					}
+					deps.permissions.setAutoApprove?.(session.sessionId, true);
+				} else {
+					await deps.acp.setMode(session.sessionId, modeId);
+					deps.permissions.setAutoApprove?.(session.sessionId, false);
+				}
 				deps.store.updateSettings(key, deps.config.defaultCwd, { modeId });
-				const view = await buildModeView(deps, chatId, threadId, session);
+				const updatedRecord = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				const view = await buildModeView(deps, chatId, threadId, {
+					...session,
+					record: updatedRecord,
+				});
 				await Promise.all([
 					ctx.answerCallbackQuery({ text: `Mode: ${modeId}` }).catch(() => {}),
 					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),

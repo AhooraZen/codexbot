@@ -1,6 +1,7 @@
+import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { findCodexSessionFile, resolveCodexHomeDir } from "./sessions";
 
 export interface CodexMcpEntry {
 	readonly name: string;
@@ -23,8 +24,7 @@ const KEY_VAL_RE = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/;
 
 /** Resolve the Codex home directory (`CODEX_HOME` or `~/.codex`). */
 export function resolveCodexHome(explicitHome?: string): string {
-	const trimmed = explicitHome?.trim() || process.env.CODEX_HOME?.trim();
-	return trimmed || join(homedir(), ".codex");
+	return resolveCodexHomeDir(explicitHome);
 }
 
 function unquoteTomlString(raw: string): string {
@@ -152,4 +152,95 @@ export function resolveContextUsage(usage?: { used: number; size: number }): Con
 		pctText,
 		ratioText: `${formatTokenCount(used)}/${formatTokenCount(limit)}`,
 	};
+}
+
+export interface CodexMeasuredContext {
+	readonly used: number;
+	readonly size: number;
+	readonly inputTokens: number;
+	readonly cachedInputTokens: number;
+	readonly outputTokens: number;
+	readonly reasoningTokens: number;
+	readonly lineIndex: number;
+	readonly filePath: string;
+	readonly compactedAfterLastTokenCount: boolean;
+}
+
+function asFiniteNumber(v: unknown): number {
+	return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+/**
+ * Measure session context usage directly from a local Codex rollout JSONL file.
+ * Returns null if no rollout file or `token_count` event exists yet.
+ */
+export function measureCodexSessionContextUsage(
+	sessionId: string,
+	codexHome?: string,
+): CodexMeasuredContext | null {
+	const filePath = findCodexSessionFile(sessionId, codexHome);
+	if (!filePath) return null;
+	let raw: string;
+	try {
+		const info = statSync(filePath);
+		if (info.size === 0 || info.size > 64 * 1024 * 1024) return null;
+		raw = readFileSync(filePath, "utf8");
+	} catch {
+		return null;
+	}
+
+	const lines = raw.split(/\r?\n/);
+	let lastMeasured: CodexMeasuredContext | null = null;
+	let lastTokenLine = -1;
+	let lastCompactLine = -1;
+
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (!line || !line.includes("event_msg")) continue;
+		let obj: Record<string, unknown>;
+		try {
+			obj = JSON.parse(line) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (obj.type !== "event_msg" || !obj.payload || typeof obj.payload !== "object") continue;
+		const payload = obj.payload as Record<string, unknown>;
+		if (payload.type === "context_compacted") {
+			lastCompactLine = i;
+			continue;
+		}
+		if (payload.type !== "token_count" || !payload.info || typeof payload.info !== "object") {
+			continue;
+		}
+		const info = payload.info as Record<string, unknown>;
+		const lastUsage = (info.last_token_usage ?? info.total_token_usage) as
+			| Record<string, unknown>
+			| undefined;
+		if (!lastUsage || typeof lastUsage !== "object") continue;
+		const inputTokens = asFiniteNumber(lastUsage.input_tokens);
+		const cachedInputTokens = asFiniteNumber(lastUsage.cached_input_tokens);
+		const outputTokens = asFiniteNumber(lastUsage.output_tokens);
+		const reasoningTokens = asFiniteNumber(lastUsage.reasoning_output_tokens);
+		const totalRaw = asFiniteNumber(lastUsage.total_tokens);
+		const used = totalRaw > 0 ? totalRaw : inputTokens + cachedInputTokens + outputTokens;
+		const windowSize = asFiniteNumber(info.model_context_window);
+		lastTokenLine = i;
+		lastMeasured = {
+			used,
+			size: windowSize > 0 ? windowSize : CODEX_DEFAULT_CONTEXT_LIMIT,
+			inputTokens,
+			cachedInputTokens,
+			outputTokens,
+			reasoningTokens,
+			lineIndex: i,
+			filePath,
+			compactedAfterLastTokenCount: false,
+		};
+	}
+
+	if (!lastMeasured) return null;
+	if (lastCompactLine > lastTokenLine) {
+		return { ...lastMeasured, compactedAfterLastTokenCount: true };
+	}
+	return lastMeasured;
 }

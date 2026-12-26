@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCodexChildEnv } from "../src/acp/env";
 import {
+	findCodexSessionFile,
+	readCodexSessionPrompts,
+	truncateCodexSessionToLine,
+} from "../src/acp/sessions";
+import {
 	CODEX_DEFAULT_CONTEXT_LIMIT,
 	fetchCodexEnvironment,
 	formatTokenCount,
+	measureCodexSessionContextUsage,
 	parseCodexMcpConfig,
 	resolveContextUsage,
 } from "../src/acp/usage";
@@ -116,5 +122,70 @@ describe("codex env, MCP config, and context usage helpers", () => {
 			pctText: "19.2%",
 			ratioText: "52.2k/272k",
 		});
+	});
+
+	test("rollout JSONL helpers locate session, measure token_count, list prompts, and truncate in place", () => {
+		const home = mkdtempSync(join(tmpdir(), "codexbot-rollout-test-"));
+		try {
+			const sid = "0195aaaa-bbbb-cccc-dddd-000000000001";
+			const dayDir = join(home, "sessions", "2026", "12", "26");
+			mkdirSync(dayDir, { recursive: true });
+			const filePath = join(dayDir, `rollout-2026-12-26T10-00-00-${sid}.jsonl`);
+			const lines = [
+				JSON.stringify({ timestamp: "2026-12-26T10:00:00Z", type: "session_meta", payload: { id: sid } }),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:01Z",
+					type: "event_msg",
+					payload: { type: "user_message", message: "first user prompt" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:00:02Z",
+					type: "event_msg",
+					payload: {
+						type: "token_count",
+						info: {
+							model_context_window: 258_400,
+							last_token_usage: {
+								input_tokens: 10_000,
+								cached_input_tokens: 2_000,
+								output_tokens: 500,
+								reasoning_output_tokens: 200,
+								total_tokens: 12_500,
+							},
+						},
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:01:00Z",
+					type: "event_msg",
+					payload: { type: "user_message", message: "second user prompt" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-26T10:01:05Z",
+					type: "event_msg",
+					payload: { type: "context_compacted" },
+				}),
+			];
+			writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+
+			expect(findCodexSessionFile(sid, home)).toBe(filePath);
+			const measured = measureCodexSessionContextUsage(sid, home);
+			expect(measured).not.toBeNull();
+			expect(measured?.used).toBe(12_500);
+			expect(measured?.size).toBe(258_400);
+			expect(measured?.reasoningTokens).toBe(200);
+			expect(measured?.compactedAfterLastTokenCount).toBe(true);
+
+			const prompts = readCodexSessionPrompts(sid, home);
+			expect(prompts.map((p) => p.text)).toEqual(["second user prompt", "first user prompt"]);
+			expect(prompts[0]?.lineIndex).toBe(3);
+
+			const trunc = truncateCodexSessionToLine(sid, 3, home);
+			expect(trunc).toEqual({ ok: true, remainingLines: 3, deletedLines: 2 });
+			expect(readCodexSessionPrompts(sid, home).map((p) => p.text)).toEqual(["first user prompt"]);
+			expect(measureCodexSessionContextUsage(sid, home)?.compactedAfterLastTokenCount).toBe(false);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
 	});
 });

@@ -1,0 +1,28 @@
+# codexbot Agent Notes
+
+## Cross-Repo Parity (`codexbot` <-> `acpbot`)
+Sibling repo: `/home/ahoura/Projects/acpbot`.
+Mirror shared fixes, formatting/UI updates, scripts, and version/release tooling to `acpbot` in the same task (or flag explicitly if intentionally skipped).
+
+| Module / Area | Sync Rule | Notes |
+|---|---|---|
+| `src/telegram/**` | Mirror 1:1 | Formatter, `quote.ts` (no truncation on >4000 chars), rich dispatch/auto/media, `draft-streamer.ts`, `active-turns.ts`, `send-file.ts`, `typing.ts`. |
+| `src/mcp/telegram-bridge.ts` | Mirror 1:1 | Keep bridge tool signatures and payload guards aligned. |
+| `src/acp/turn-progress.ts` | Mirror 1:1 | Progress rendering, Option B collapsed `<details>` + nested inner `Thinking · Tools` in groups. |
+| `src/acp/telegram-prompt.ts` | Mirror 1:1 | Telegram prompt/turn formatting helpers. |
+| `src/handlers/permissions.ts` | Mirror 1:1 | Permission buttons, allow/deny flow, prompt auto-delete. |
+| `src/utils/native-core.ts` | Mirror 1:1 | Resolves Rust `libbot_core.so` from repo/binary dir regardless of `cwd`. Both repos share `bot_core`. |
+| `update.sh` / `update.ps1` | Mirror w/ naming | `codexbot` fetches SHA-256-verified `bot_core` from `AhooraZen/acpbot` (`releases/latest/download`, fallback `bot-core-latest`) and restarts via `codexbot.sh`/`codexbot.ps1`. |
+| `install.sh` / `install.ps1` | Mirror w/ naming | PowerShell uses `[System.IO.Path]::GetTempPath()` and `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq X64`. |
+| Versioning / CHANGELOG | Mirror structure | `package.json`, `CHANGELOG.md`, `scripts/bump-version.ts`, `.githooks/pre-commit`, `.github/workflows/release.yml`. Keep launcher/binary naming repo-specific. |
+
+## Codex-Specific Differences (Do NOT Overwrite from `acpbot`)
+- Effort option ID: `codex-acp` returns its own `configOptions` schema; keep support for both `reasoning_effort` and `thought_level`.
+- Launchers & naming: `codexbot.sh` / `codexbot.ps1` (ensure `PATH` includes `$HOME/.local/bin`, `$HOME/.bun/bin`, `$HOME/.cargo/bin`, `/usr/local/bin`).
+- Context/usage source: no Antigravity-only `gen_metadata` assumptions; use live `usage_update` + `~/.codex/sessions` rollout JSONL where available.
+- Existing Codex UX: preserve `/steer`, `/stop`, `/fork`, `/sessions`, `/compact` when syncing `src/handlers/commands.ts` or `src/handlers/turn.ts`.
+
+## Verification Before Done
+- `bunx tsc --noEmit`
+- `bun test`
+- `bash -n codexbot.sh install.sh update.sh` (when scripts change)

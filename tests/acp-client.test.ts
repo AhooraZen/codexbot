@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AcpClient } from "../src/acp/client";
+import { AcpClient, findEffortConfigOption, resolveEffortConfigId } from "../src/acp/client";
 import type { AcpSessionUpdate } from "../src/acp/types";
 
 const tempDirs: string[] = [];
@@ -16,6 +16,35 @@ const args = process.argv.slice(2);
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let lastPromptText = "";
 let authCalled = false;
+
+let currentEffort = "low";
+
+function makeConfigOptions(modelVal: string, effortVal: string) {
+	return [
+		{
+			id: "model",
+			name: "Model",
+			description: "Model Codex uses",
+			category: "model",
+			type: "select",
+			currentValue: modelVal,
+			options: [{ value: "gpt-5-codex", name: "5 Codex", description: null }],
+		},
+		{
+			id: "reasoning_effort",
+			name: "Reasoning effort",
+			description: "How much reasoning effort the model should use",
+			category: "thought_level",
+			type: "select",
+			currentValue: effortVal,
+			options: [
+				{ value: "low", name: "Low", description: null },
+				{ value: "medium", name: "Medium", description: null },
+				{ value: "high", name: "High", description: null },
+			],
+		},
+	];
+}
 
 function send(obj: unknown) {
 	process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -66,17 +95,7 @@ rl.on("line", (line) => {
 						{ id: "workspace-write", name: "Workspace Write", description: null },
 					],
 				},
-				configOptions: [
-					{
-						id: "model",
-						name: "Model",
-						description: "Model Codex uses",
-						category: "model",
-						type: "select",
-						currentValue: "gpt-5-codex",
-						options: [{ value: "gpt-5-codex", name: "5 Codex", description: null }],
-					},
-				],
+				configOptions: makeConfigOptions("gpt-5-codex", currentEffort),
 			},
 		});
 		send({
@@ -99,17 +118,21 @@ rl.on("line", (line) => {
 	}
 
 	if (method === "session/set_config_option") {
-		const configOptions = [
-			{
-				id: "model",
-				name: "Model",
-				description: "Model Codex uses",
-				category: "model",
-				type: "select",
-				currentValue: params.value,
-				options: [{ value: "gpt-5-codex", name: "5 Codex", description: null }],
-			},
-		];
+		if (params.configId === "thought_level") {
+			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+			return;
+		}
+		if (params.configId === "reasoning_effort") {
+			if (!["low", "medium", "high"].includes(params.value)) {
+				send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+				return;
+			}
+			currentEffort = params.value;
+		}
+		const configOptions = makeConfigOptions(
+			params.configId === "model" ? params.value : "gpt-5-codex",
+			currentEffort,
+		);
 		send({
 			jsonrpc: "2.0",
 			method: "session/update",
@@ -254,5 +277,45 @@ describe("AcpClient codex-acp wire compatibility", () => {
 		expect(loaded.sessionId).toBe(state.sessionId);
 
 		await acp.closeSession(state.sessionId);
+	});
+
+	test("normalizes effort configId aliases to reasoning_effort, validates values, and updates cached usage", async () => {
+		const state = await acp.newSession({ cwd: dir });
+		expect(findEffortConfigOption(state.configOptions)?.id).toBe("reasoning_effort");
+		expect(resolveEffortConfigId(state.configOptions, "thought_level")).toBe("reasoning_effort");
+		expect(resolveEffortConfigId(state.configOptions, "effort")).toBe("reasoning_effort");
+		expect(resolveEffortConfigId(state.configOptions, "reasoning_effort")).toBe("reasoning_effort");
+
+		// Calling with legacy `thought_level` alias must route to `reasoning_effort` and normalize case
+		const updated = await acp.setConfigOption(state.sessionId, "thought_level", "HIGH");
+		expect(findEffortConfigOption(updated)?.currentValue).toBe("high");
+
+		// Invalid value must fail cleanly with valid options list
+		await expect(acp.setConfigOption(state.sessionId, "thought_level", "bogus")).rejects.toThrow(
+			/Invalid reasoning_effort value "bogus"\. Valid values: low, medium, high/,
+		);
+
+		// setCachedUsage matches acpbot contract
+		acp.setCachedUsage(state.sessionId, { used: 1234, size: 258400 });
+		expect(acp.getSessionCache(state.sessionId)?.usage).toEqual({ used: 1234, size: 258400 });
+		acp.setCachedUsage(state.sessionId, undefined);
+		expect(acp.getSessionCache(state.sessionId)?.usage).toBeUndefined();
+
+		await acp.closeSession(state.sessionId);
+	});
+
+	test("preserves exact thought_level id for legacy/mock schemas", () => {
+		const legacyOpts = [
+			{
+				id: "thought_level",
+				name: "Thought Level",
+				type: "select",
+				currentValue: "high",
+				options: [{ value: "high", name: "High" }],
+			},
+		];
+		expect(findEffortConfigOption(legacyOpts)?.id).toBe("thought_level");
+		expect(resolveEffortConfigId(legacyOpts, "thought_level")).toBe("thought_level");
+		expect(resolveEffortConfigId(legacyOpts, "reasoning_effort")).toBe("thought_level");
 	});
 });

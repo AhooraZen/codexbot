@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download & verify bot_core binaries from AhooraZen/acpbot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_REPO: AhooraZen/acpbot
+        run: |
+          mkdir -p release-assets
+          CORE_URL_LATEST="https://github.com/${CORE_REPO}/releases/latest/download"
+          CORE_URL_FALLBACK="https://github.com/${CORE_REPO}/releases/download/bot-core-latest"
+          DOWNLOADED=0
+
+          if gh release download --repo "$CORE_REPO" --dir release-assets \
+            --pattern "libbot_core-*" \
+            --pattern "bot_core-*" \
+            --pattern "SHA256SUMS" 2>/dev/null; then
+            DOWNLOADED=1
+          elif gh release download bot-core-latest --repo "$CORE_REPO" --dir release-assets \
+            --pattern "libbot_core-*" \
+            --pattern "bot_core-*" \
+            --pattern "SHA256SUMS" 2>/dev/null; then
+            DOWNLOADED=1
+          else
+            for asset in libbot_core-linux-x86_64.so libbot_core-linux-aarch64.so bot_core-windows-x86_64.dll SHA256SUMS; do
+              curl -fsSL "$CORE_URL_LATEST/$asset" -o "release-assets/$asset" 2>/dev/null \
+                || curl -fsSL "$CORE_URL_FALLBACK/$asset" -o "release-assets/$asset" 2>/dev/null \
+                || true
+            done
+            if [ -n "$(ls -A release-assets 2>/dev/null)" ]; then
+              DOWNLOADED=1
+            fi
+          fi
+
+          if [ "$DOWNLOADED" -eq 1 ] && [ -f release-assets/SHA256SUMS ]; then
+            (cd release-assets && sha256sum -c --ignore-missing SHA256SUMS)
+          elif [ "$DOWNLOADED" -eq 0 ]; then
+            echo "::warning::No bot_core release assets found in ${CORE_REPO}; publishing without native binaries"
+          fi
+          ls -lh release-assets
+
+      - name: Extract changelog notes
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          awk -v v="$VER" '
+            $0 ~ "^## \\[" v "\\]" { flag=1; next }
+            flag && $0 ~ "^## \\[" { exit }
+            flag { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release v${VER}" > release-notes.md
+          fi
+          cat release-notes.md
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "codexbot $TAG" \
+              --notes-file release-notes.md \
+              --latest
+            if [ -n "$(ls -A release-assets 2>/dev/null)" ]; then
+              gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+          else
+            if [ -n "$(ls -A release-assets 2>/dev/null)" ]; then
+              gh release create "$TAG" release-assets/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "codexbot $TAG" \
+                --notes-file release-notes.md \
+                --latest
+            else
+              gh release create "$TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "codexbot $TAG" \
+                --notes-file release-notes.md \
+                --latest
+            fi
+          fi

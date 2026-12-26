@@ -1,5 +1,7 @@
 param(
     [string]$Dir = $(if ($env:CODEXBOT_DIR) { $env:CODEXBOT_DIR } else { Join-Path $HOME "codexbot" }),
+    [switch]$WithCore,
+    [switch]$NoCore,
     [switch]$Start,
     [switch]$Yes,
     [switch]$Help
@@ -12,10 +14,12 @@ if ($Help) {
 codexbot installer (Windows PowerShell)
 
 Usage:
-  install.ps1 [-Dir <path>] [-Start] [-Yes]
+  install.ps1 [-Dir <path>] [-WithCore | -NoCore] [-Start] [-Yes]
 
 Options:
   -Dir <path>  Target directory when cloning (default: ~\codexbot)
+  -WithCore    Download optional Rust bot_core.dll without prompting
+  -NoCore      Skip optional Rust bot_core.dll
   -Start       Start .\codexbot.ps1 daemon after setup
   -Yes         Skip interactive prompts (auto-install Bun if missing)
   -Help        Show this help
@@ -24,6 +28,8 @@ Options:
 }
 
 $RepoUrl = if ($env:CODEXBOT_REPO_URL) { $env:CODEXBOT_REPO_URL } else { "https://github.com/AhooraZen/codexbot.git" }
+$CoreLatestUrl = if ($env:CODEXBOT_CORE_URL) { $env:CODEXBOT_CORE_URL } else { "https://github.com/AhooraZen/acpbot/releases/latest/download" }
+$CoreFallbackUrl = "https://github.com/AhooraZen/acpbot/releases/download/bot-core-latest"
 
 function Write-Step([string]$Num, [string]$Text) {
     Write-Host "[$Num] " -ForegroundColor Cyan -NoNewline
@@ -52,8 +58,8 @@ Write-Host "codexbot installer" -ForegroundColor White
 Write-Host "OpenAI Codex ACP -> Telegram Bot API 10.4 (MCP auto-attached per session)" -ForegroundColor DarkGray
 Write-Host ""
 
-# [1/5] Runtime check (Bun >= 1.5)
-Write-Step "1/5" "Checking runtime..."
+# [1/6] Runtime check (Bun >= 1.5)
+Write-Step "1/6" "Checking runtime..."
 if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
     $installBun = if ($Yes) { "y" } else { Read-Host "  Bun not found. Install from https://bun.sh/install.ps1? [Y/n]" }
     if ($installBun -eq "" -or $installBun -match '^[Yy]$') {
@@ -84,8 +90,8 @@ if ($codexCmd) {
     Write-Warn "codex CLI not on PATH -- install @openai/codex & sign in before starting (or set CODEX_BIN in .env)"
 }
 
-# [2/5] Repo setup
-Write-Step "2/5" "Preparing repository..."
+# [2/6] Repo setup
+Write-Step "2/6" "Preparing repository..."
 if ((Test-Path "package.json") -and (Test-Path "src/index.ts")) {
     $TargetDir = (Get-Location).Path
     Write-Ok "Using existing checkout: $TargetDir"
@@ -105,15 +111,79 @@ if ((Test-Path "package.json") -and (Test-Path "src/index.ts")) {
     Write-Ok "Cloned to $TargetDir"
 }
 
-# [3/5] Dependencies
-Write-Step "3/5" "Installing dependencies..."
+# [3/6] Dependencies
+Write-Step "3/6" "Installing dependencies..."
 Set-Location $TargetDir
 bun install --frozen-lockfile 2>$null
 if ($LASTEXITCODE -ne 0) { bun install }
 Write-Ok "Dependencies installed"
 
-# [4/5] Environment config
-Write-Step "4/5" "Configuring .env..."
+# [4/6] Optional native Rust bot_core.dll
+Write-Step "4/6" "Optional native Rust core..."
+$arch = $env:PROCESSOR_ARCHITECTURE
+$osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$isX64 = ($arch -eq "AMD64" -or $osArch -eq [System.Runtime.InteropServices.Architecture]::X64)
+$coreAsset = if ($isX64) { "bot_core-windows-x86_64.dll" } else { $null }
+
+$doCore = $false
+if ($coreAsset) {
+    if ($WithCore) {
+        $doCore = $true
+    } elseif (-not $NoCore -and -not $Yes) {
+        $coreAns = Read-Host "  Download optional Rust bot_core.dll (x86_64) from AhooraZen/acpbot release? [y/N]"
+        if ($coreAns -match '^[Yy]$') { $doCore = $true }
+    }
+} else {
+    Write-Warn "No prebuilt bot_core release for $arch (TypeScript fallback works fine)"
+}
+
+if ($doCore) {
+    $binDir = Join-Path $TargetDir "bin"
+    if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+    $tempDir = [System.IO.Path]::GetTempPath()
+    $tmpCore = Join-Path $tempDir ("bot_core_" + [Guid]::NewGuid().ToString("N") + ".dll")
+    $tmpSums = Join-Path $tempDir ("bot_core_sums_" + [Guid]::NewGuid().ToString("N") + ".txt")
+    $downloadedFrom = $null
+
+    foreach ($baseUrl in @($CoreLatestUrl, $CoreFallbackUrl)) {
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/$coreAsset" -OutFile $tmpCore -UseBasicParsing
+            $downloadedFrom = $baseUrl
+            break
+        } catch {
+            continue
+        }
+    }
+
+    if ($downloadedFrom) {
+        $sumOk = $true
+        try {
+            Invoke-WebRequest -Uri "$downloadedFrom/SHA256SUMS" -OutFile $tmpSums -UseBasicParsing
+            $matchLine = Get-Content $tmpSums | Where-Object { $_ -match "\s+$([regex]::Escape($coreAsset))$" } | Select-Object -First 1
+            if ($matchLine) {
+                $expected = ($matchLine -split '\s+')[0].ToLowerInvariant()
+                $actual = (Get-FileHash -Path $tmpCore -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($expected -and $expected -ne $actual) {
+                    $sumOk = $false
+                    Write-Warn "SHA-256 mismatch for $coreAsset -- skipping"
+                }
+            }
+        } catch { }
+        if ($sumOk) {
+            Move-Item -Path $tmpCore -Destination (Join-Path $binDir "bot_core.dll") -Force
+            Write-Ok "Installed bin\bot_core.dll ($coreAsset)"
+        }
+    } else {
+        Write-Warn "Could not download $coreAsset (falling back to TypeScript formatter)"
+    }
+    if (Test-Path $tmpCore) { Remove-Item $tmpCore -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $tmpSums) { Remove-Item $tmpSums -Force -ErrorAction SilentlyContinue }
+} elseif ($coreAsset) {
+    Write-Host "  Skipped (TypeScript fallback enabled)" -ForegroundColor DarkGray
+}
+
+# [5/6] Environment config
+Write-Step "5/6" "Configuring .env..."
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
     Write-Ok "Created .env from .env.example"
@@ -151,8 +221,8 @@ if (-not $Yes) {
     }
 }
 
-# [5/5] Launch or summary
-Write-Step "5/5" "Finishing up..."
+# [6/6] Launch or summary
+Write-Step "6/6" "Finishing up..."
 Write-Ok "Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
 if ($Start) {

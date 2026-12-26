@@ -57,6 +57,13 @@ class FakeAcpClient {
 	public sessionsList: AcpSessionSummary[] = [];
 	public resumeFailIds = new Set<string>();
 	public scriptedPromptUpdates: AcpSessionUpdate[] = [];
+	public setCachedUsageCalls: Array<{ sessionId: string; usage?: { used: number; size: number } }> = [];
+
+	setCachedUsage(sessionId: string, usage?: { used: number; size: number }): void {
+		this.setCachedUsageCalls.push({ sessionId, usage });
+		const cache = this.caches.get(sessionId);
+		if (cache) cache.usage = usage;
+	}
 
 	private makeCache(sessionId: string, modelId = SHORT_MODEL_ID, thoughtLevel = "high"): AcpSessionCache {
 		const effortOptions =
@@ -265,10 +272,14 @@ function createHarness() {
 		},
 	} as unknown as TelegramMcpBridge;
 
+	const autoApproveCalls: Array<{ sessionId: string; enabled: boolean }> = [];
 	const permissions = {
 		bindSession() {},
 		unbindSession() {},
 		cancelForSession() {},
+		setAutoApprove(sessionId: string, enabled: boolean) {
+			autoApproveCalls.push({ sessionId, enabled });
+		},
 	} as unknown as PermissionBroker;
 
 	const config: AppConfig = {
@@ -408,6 +419,7 @@ function createHarness() {
 		extraDir,
 		store,
 		acp,
+		autoApproveCalls,
 		deps,
 		apiCalls,
 		registeredTargets,
@@ -821,5 +833,75 @@ describe("R3 /model <query> and /effort <level> selection, fallback, and UI", ()
 		expect(text).toContain("Gemini Flash Lite");
 		expect(text).toContain("Medium");
 		expect(text).toContain("medium");
+	});
+});
+
+describe("R4 codex-acp reasoning_effort, bypass mode, /context, and /undo", () => {
+	test("routes /effort and effort:set callback to reasoning_effort option ID when present", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/new");
+		const sid = h.store.getChatSession(key)!.sessionId!;
+		const cache = h.acp.getSessionCache(sid)!;
+		cache.configOptions = [
+			cache.configOptions[0]!,
+			{
+				id: "reasoning_effort",
+				name: "Reasoning effort",
+				category: "thought_level",
+				type: "select",
+				currentValue: "low",
+				options: [
+					{ value: "low", name: "Low" },
+					{ value: "medium", name: "Medium" },
+					{ value: "high", name: "High" },
+				],
+			},
+		];
+
+		h.acp.calls.length = 0;
+		await h.sendCommand("/effort high");
+		expect(h.acp.calls).toContainEqual({
+			method: "setConfigOption",
+			args: [sid, "reasoning_effort", "high"],
+		});
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("high");
+	});
+
+	test("/mode includes Bypass (No Ask) and never sends virtual 'bypass' to ACP setMode", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/mode");
+		expect(h.lastMessageText()).toContain("Bypass (No Ask)");
+		expect(h.lastKeyboardCallbacks()).toContain("mode:set:bypass");
+
+		h.acp.calls.length = 0;
+		await h.clickCallback("mode:set:bypass");
+		expect(h.store.getChatSession(key)?.modeId).toBe("bypass");
+		expect(h.acp.calls.some((c) => c.method === "setMode" && c.args[1] === "bypass")).toBe(false);
+		expect(h.autoApproveCalls.at(-1)?.enabled).toBe(true);
+
+		await h.clickCallback("mode:set:plan");
+		expect(h.store.getChatSession(key)?.modeId).toBe("plan");
+		expect(h.autoApproveCalls.at(-1)?.enabled).toBe(false);
+	});
+
+	test("/context (/ctx) reports live usage_update cache and /undo handles missing rollout honestly", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/new");
+		const sid = h.store.getChatSession(key)!.sessionId!;
+		h.acp.setCachedUsage(sid, { used: 42_500, size: 200_000 });
+
+		await h.sendCommand("/ctx");
+		const ctxText = h.lastMessageText();
+		expect(ctxText).toContain("Context Usage");
+		expect(ctxText).toContain("42.5k/200k");
+		expect(h.lastKeyboardCallbacks()).toContain("menu:context");
+
+		await h.sendCommand("/undo");
+		const undoText = h.lastMessageText();
+		expect(undoText).toContain("Undo History");
+		expect(undoText).toContain("No local Codex rollout prompts");
 	});
 });

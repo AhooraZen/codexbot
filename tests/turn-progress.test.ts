@@ -14,6 +14,7 @@ import {
 	renderTasksMarkdown,
 	stepStatusIcon,
 	TurnProgressTracker,
+	wrapGroupCollapsedOutput,
 } from "../src/acp/turn-progress";
 import type {
 	AcpConfigOption,
@@ -22,7 +23,7 @@ import type {
 	AcpSessionUpdate,
 } from "../src/acp/types";
 import type { AppConfig } from "../src/config";
-import type { PermissionBroker } from "../src/handlers/permissions";
+import { BYPASS_MODE_ID, PermissionBroker } from "../src/handlers/permissions";
 import { type BotDeps, runTurn } from "../src/handlers/turn";
 import type { TelegramMcpBridge } from "../src/mcp/telegram-bridge";
 import { chatKey, SessionStore } from "../src/store";
@@ -1437,5 +1438,206 @@ describe("Bot API 10.4 mobile polish, escaping, leak guards, and hot-renderer pe
 		const tasksSnap3 = tracker.renderTasks();
 		expect(tasksSnap3).toContain("○ Not running");
 		expect(tasksSnap3).not.toBe(tasksSnap1);
+	});
+});
+
+describe("Group Option B collapsed <details>, reasoning_effort ID, and PermissionBroker", () => {
+	test("renderGroupProgressRichMarkdown wraps thinking, previous output, steps, tools, and tasks in one collapsed <details> with tag-safe maxChars", () => {
+		const md = renderGroupProgressRichMarkdown({
+			thoughtText: "<tg-thinking>leak</tg-thinking>Inspecting config </details> safely.",
+			previousOutput: "Checking logs before editing…",
+			tools: [
+				{
+					name: "read_file",
+					preview: "src/config.ts",
+					status: "done",
+					startTime: Date.now() - 500,
+					durationMs: 500,
+				},
+			],
+			steps: [
+				{ label: "Read config", status: "done" },
+				{ label: "Apply fix", status: "in_progress" },
+			],
+			tasks: [
+				{
+					id: "w1",
+					kind: "subagent",
+					name: "helper",
+					running: true,
+					model: "GPT-5 Codex",
+					effort: "High",
+				},
+			],
+			elapsedMs: 9_000,
+		});
+
+		expect(md.match(/<details\b/g)?.length).toBe(1);
+		expect(md.match(/<\/details>/g)?.length).toBe(1);
+		expect(md).not.toContain("<details open");
+		expect(md).not.toContain("<tg-thinking>");
+		expect(md).not.toContain("leak");
+		expect(md).toContain("<aside>");
+		expect(md).toContain("Inspecting config &lt;/details&gt; safely.");
+		expect(md).toContain("Checking logs before editing…");
+		expect(md).toContain("<footer>1/1 tools · Steps 1/2 · 1 running · ==9.0s==</footer>");
+		const detailsClose = md.indexOf("</details>");
+		expect(md.indexOf("<aside>")).toBeLessThan(md.indexOf("<details>"));
+		expect(md.indexOf("<footer>")).toBeGreaterThan(detailsClose);
+		expect(md.indexOf("<tg-button-row>")).toBeGreaterThan(detailsClose);
+
+		const clipped = renderGroupProgressRichMarkdown({
+			thoughtText: "Reasoning line\n".repeat(40),
+			previousOutput: "Old progress output\n".repeat(30),
+			tools: [],
+			steps: [],
+			tasks: [],
+			elapsedMs: 4_000,
+			maxChars: 380,
+		});
+		expect(clipped.length).toBeLessThanOrEqual(380);
+		expect(clipped.match(/<details\b/g)?.length).toBe(1);
+		expect(clipped.match(/<\/details>/g)?.length).toBe(1);
+		expect(clipped).toContain("<footer>==4.0s==</footer>");
+		expect(clipped).toContain("</tg-button-row>");
+	});
+
+	test("wrapGroupCollapsedOutput nests Thinking + Tools in an inner collapsed <details> inside the outer collapsed <details>", () => {
+		const wrapped = wrapGroupCollapsedOutput({
+			body: 'Done! Example: `<tg-button-row></tg-button-row>`\n\n<tg-button-row><tg-button type="url" url="https://example.com">Docs</tg-button></tg-button-row>',
+			thoughtText: "<tg-thinking>hidden</tg-thinking>Checked edge cases </details>.",
+			intermediateOutput: "Preliminary scan finished.",
+			progressMarkdown: "**Steps** (`1/1`)\n\n- [x] Verify",
+			toolsMarkdown: "**Tools (1)**\n\n| Tool | Target | Time |\n|:-----|:-------|-----:|\n| ✓ `read_file` | a.ts | 0.2s |",
+			footer: "<footer>==Done== · GPT-5 Codex</footer>",
+		});
+
+		expect(wrapped.match(/<details\b/g)?.length).toBe(2);
+		expect(wrapped.match(/<\/details>/g)?.length).toBe(2);
+		expect(wrapped).not.toContain("<details open");
+		expect(wrapped).not.toContain("<tg-thinking>");
+		expect(wrapped).not.toContain("hidden");
+		expect(wrapped).toContain("`<tg-button-row></tg-button-row>`");
+		const outerStart = wrapped.indexOf("<details>");
+		const innerStart = wrapped.indexOf("<details><summary>Thinking · Tools</summary>");
+		const innerEnd = wrapped.indexOf("</details>", innerStart);
+		const outerEnd = wrapped.lastIndexOf("</details>");
+		expect(innerStart).toBeGreaterThan(outerStart);
+		expect(outerEnd).toBeGreaterThan(innerEnd);
+		expect(wrapped.indexOf("Done!")).toBeGreaterThan(outerStart);
+		expect(wrapped.indexOf("Done!")).toBeLessThan(innerStart);
+		expect(wrapped.indexOf("Preliminary scan finished.")).toBeGreaterThan(outerStart);
+		expect(wrapped.indexOf("Preliminary scan finished.")).toBeLessThan(innerStart);
+		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeGreaterThan(innerStart);
+		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeLessThan(innerEnd);
+		expect(wrapped.indexOf("read_file")).toBeGreaterThan(innerStart);
+		expect(wrapped.indexOf("read_file")).toBeLessThan(innerEnd);
+		expect(wrapped.indexOf("<footer>==Done== · GPT-5 Codex</footer>")).toBeGreaterThan(innerEnd);
+		expect(wrapped.indexOf("<footer>==Done== · GPT-5 Codex</footer>")).toBeLessThan(outerEnd);
+		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(outerEnd);
+	});
+
+	test("resolves codex-acp reasoning_effort option ID cleanly alongside thought_level", () => {
+		const tracker = new TurnProgressTracker(() => ({
+			cache: {
+				sessionId: "s-codex",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gpt-5-codex", options: [] },
+					{
+						id: "reasoning_effort",
+						name: "Reasoning effort",
+						type: "select",
+						currentValue: "xhigh",
+						options: [{ value: "xhigh", name: "Extra High" }],
+					},
+				],
+				availableCommands: [],
+			},
+		}));
+
+		tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "tc-re-1",
+			name: "invoke_subagent",
+			status: "running",
+			args: { Role: "Verifier", Model: "inherit" },
+		});
+		expect(tracker.getTasks()[0]?.effort).toBe("Extra High");
+	});
+
+	test("PermissionBroker exports BYPASS_MODE_ID, auto-approves when enabled, and deletes card with ✓/✗ toast on allow/deny", async () => {
+		expect(BYPASS_MODE_ID).toBe("bypass");
+		const responses: Array<{ rpcId: string | number; outcome: unknown }> = [];
+		const deleted: Array<{ chatId: number; messageId: number }> = [];
+		const toasts: string[] = [];
+
+		const acp = {
+			respondPermission: (rpcId: string | number, outcome: unknown) => {
+				responses.push({ rpcId, outcome });
+			},
+		} as unknown as AcpClient;
+
+		const bot = new Bot("123:TEST");
+		bot.api.config.use(async (_prev, method, payload) => {
+			const p = payload as Record<string, unknown>;
+			if (method === "deleteMessage") {
+				deleted.push({ chatId: Number(p.chat_id), messageId: Number(p.message_id) });
+				return { ok: true, result: true } as never;
+			}
+			return {
+				ok: true,
+				result: {
+					message_id: 777,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: Number(p.chat_id ?? 1), type: "private" },
+					text: "ok",
+				},
+			} as never;
+		});
+
+		const broker = new PermissionBroker(acp, bot.api, new Set([42]));
+		broker.bindSession("s-perm", { chatId: 100, autoApprove: true });
+		await broker.handleRequest({
+			rpcId: "rpc-auto",
+			sessionId: "s-perm",
+			options: [
+				{ optionId: "deny", name: "Deny", kind: "reject_once" },
+				{ optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+				{ optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+			],
+		});
+		expect(responses[0]).toEqual({
+			rpcId: "rpc-auto",
+			outcome: { outcome: "selected", optionId: "allow_always" },
+		});
+
+		broker.setAutoApprove("s-perm", false);
+		await broker.handleRequest({
+			rpcId: "rpc-manual",
+			sessionId: "s-perm",
+			options: [
+				{ optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+				{ optionId: "deny", name: "Deny", kind: "reject_once" },
+			],
+		});
+		// Extract callback token via private pending map check through handleCallback
+		const pendingMap = (broker as unknown as { pending: Map<string, { messageId?: number }> }).pending;
+		const token = [...pendingMap.keys()][0]!;
+		const handled = await broker.handleCallback({
+			callbackQuery: { data: `perm:${token}:1` },
+			from: { id: 42 },
+			chat: { id: 100 },
+			answerCallbackQuery: async (opts?: { text?: string }) => {
+				if (opts?.text) toasts.push(opts.text);
+			},
+		} as unknown as Parameters<PermissionBroker["handleCallback"]>[0]);
+
+		expect(handled).toBe(true);
+		expect(responses[1]).toEqual({
+			rpcId: "rpc-manual",
+			outcome: { outcome: "selected", optionId: "deny" },
+		});
+		expect(toasts).toEqual(["✗ Deny"]);
+		expect(deleted).toEqual([{ chatId: 100, messageId: 777 }]);
 	});
 });

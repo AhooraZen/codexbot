@@ -1,13 +1,16 @@
 import { existsSync } from "node:fs";
 import type { Context } from "grammy";
 import type { Message } from "grammy/types";
-import type { AcpClient } from "../acp/client";
+import { type AcpClient, findEffortConfigOption } from "../acp/client";
 import { TELEGRAM_SYSTEM_PROMPT_APPEND } from "../acp/telegram-prompt";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types";
 import {
 	renderGroupProgressRichMarkdown,
+	renderTurnProgressMarkdown,
 	TurnProgressTracker,
+	wrapGroupCollapsedOutput,
 } from "../acp/turn-progress";
+export { findEffortConfigOption } from "../acp/client";
 import { formatTokenCount, resolveContextUsage } from "../acp/usage";
 import type { AppConfig } from "../config";
 import type { TelegramMcpBridge } from "../mcp/telegram-bridge";
@@ -31,7 +34,7 @@ import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatc
 import { ChatActionHeartbeat } from "../telegram/utils/typing";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { buildPromptFromMessages } from "./media";
-import type { PermissionBroker } from "./permissions";
+import { BYPASS_MODE_ID, type PermissionBroker } from "./permissions";
 import {
 	type AcpQuestionItem,
 	extractQuestionsFromToolUpdate,
@@ -127,7 +130,7 @@ function formatErrorCard(errText: string): string {
 	return `<aside>⚠\uFE0E **Error:** \`${escapeHtml(compact)}\`<cite>Turn failed</cite></aside>`;
 }
 
-/** Format model display name with effort level when the model exposes a thought_level option. */
+/** Format model display name with effort level when the model exposes a thought_level/reasoning_effort option. */
 export function formatModelWithEffort(
 	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
 	fallbackModelId?: string | null,
@@ -139,7 +142,7 @@ export function formatModelWithEffort(
 		fallbackModelId ??
 		undefined;
 	if (!modelName) return undefined;
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
 	if (!effortOpt || effortOpt.options.length === 0 || !effortOpt.currentValue) {
 		return modelName;
 	}
@@ -152,7 +155,15 @@ export function formatModelWithEffort(
 	return `${modelName} ${trimmed}`;
 }
 
-const EFFORT_FALLBACK_LADDER = ["xhigh", "high", "medium", "low"] as const;
+const EFFORT_FALLBACK_LADDER = [
+	"persistent",
+	"ultra",
+	"max",
+	"xhigh",
+	"high",
+	"medium",
+	"low",
+] as const;
 
 export async function applyThoughtLevelWithFallback(
 	acp: AcpClient,
@@ -161,7 +172,8 @@ export async function applyThoughtLevelWithFallback(
 ): Promise<string | null> {
 	if (!desiredLevel) return null;
 	const cache = acp.getSessionCache(sessionId);
-	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortConfigOption(cache?.configOptions);
+	const effortId = effortOpt?.id ?? "thought_level";
 	const options = effortOpt?.options ?? [];
 
 	let target: string | undefined;
@@ -185,10 +197,10 @@ export async function applyThoughtLevelWithFallback(
 	}
 
 	if (!target) return null;
-	await acp.setConfigOption(sessionId, "thought_level", target).catch((err) => {
+	await acp.setConfigOption(sessionId, effortId, target).catch((err) => {
 		const msg = err instanceof Error ? err.message : String(err ?? "");
 		if (!msg.includes("-32602") && !msg.includes("not offered for model")) {
-			console.warn("[turn] failed to apply persisted thought_level:", err);
+			console.warn(`[turn] failed to apply persisted ${effortId}:`, err);
 		}
 	});
 	return target;
@@ -202,7 +214,14 @@ export async function applyPersistedSettings(
 	const cache = acp.getSessionCache(sessionId);
 	const parallelOps: Promise<unknown>[] = [];
 
-	if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
+	if (rec.modeId === BYPASS_MODE_ID) {
+		const backendBypass = cache?.modes?.availableModes.find(
+			(m) => m.id === "agent-full-access" || m.id === "auto",
+		)?.id;
+		if (backendBypass && cache?.modes?.currentModeId !== backendBypass) {
+			parallelOps.push(acp.setMode(sessionId, backendBypass).catch(() => {}));
+		}
+	} else if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
 		parallelOps.push(
 			acp.setMode(sessionId, rec.modeId).catch((err) => {
 				console.warn("[turn] failed to apply persisted mode:", err);
@@ -232,7 +251,7 @@ export async function applyPersistedSettings(
 		}
 	}
 	if (!needsModelChange && rec.thoughtLevel) {
-		const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+		const effortOpt = findEffortConfigOption(cache?.configOptions);
 		if (effortOpt?.currentValue !== rec.thoughtLevel) {
 			parallelOps.push(applyThoughtLevelWithFallback(acp, sessionId, rec.thoughtLevel));
 		}
@@ -242,7 +261,7 @@ export async function applyPersistedSettings(
 	}
 	if (needsModelChange && rec.thoughtLevel) {
 		const updatedCache = acp.getSessionCache(sessionId);
-		const effortOpt = updatedCache?.configOptions.find((o) => o.id === "thought_level");
+		const effortOpt = findEffortConfigOption(updatedCache?.configOptions);
 		if (effortOpt?.currentValue !== rec.thoughtLevel) {
 			await applyThoughtLevelWithFallback(acp, sessionId, rec.thoughtLevel);
 		}
@@ -548,6 +567,7 @@ async function executeTurn(
 			replyMsgId: msg.message_id,
 		});
 		deps.permissions.bindSession(sessionId, { chatId, threadId, userId });
+		deps.permissions.setAutoApprove?.(sessionId, currentRecord.modeId === BYPASS_MODE_ID);
 
 		if (blocks.length === 0) {
 			if (thinkingStarted) {
@@ -614,6 +634,9 @@ async function executeTurn(
 
 		let accumulatedText = "";
 		let hasNonWhitespaceText = false;
+		let groupThoughtText = "";
+		let groupVisibleStartOffset = 0;
+		let sawToolSinceText = false;
 		let lastThoughtPreview = "";
 		let lastThoughtUpdateAt = 0;
 		let pendingQuestions: AcpQuestionItem[] = [];
@@ -662,12 +685,15 @@ async function executeTurn(
 			);
 		};
 
-		const renderToolsDetailsSection = (
+		const getGroupIntermediateOutput = (): string =>
+			groupVisibleStartOffset > 0 ? accumulatedText.slice(0, groupVisibleStartOffset).trim() : "";
+
+		const renderToolsParts = (
 			orderedTools: ToolPipelineItem[],
 			turnTokens: number,
 			finalized: boolean,
-		): string => {
-			if (orderedTools.length === 0) return "";
+		): { summary: string; body: string } | null => {
+			if (orderedTools.length === 0) return null;
 			let totalDurMs = 0;
 			let errorCount = 0;
 			let hasRunning = false;
@@ -692,7 +718,20 @@ async function executeTurn(
 			const durPart = totalDurMs > 0 ? ` · ${formatDurationShort(totalDurMs, isFa)}` : "";
 			const tokenPart = turnTokens > 0 ? ` · ${formatTokenCount(turnTokens)} tok` : "";
 			const body = table || orderedTools.map((t) => `- \`${t.name}\` (${t.status})`).join("\n");
-			return `<details><summary>Tools (${orderedTools.length})${errPart}${durPart}${tokenPart}</summary>\n\n${body}\n\n</details>`;
+			return {
+				summary: `Tools (${orderedTools.length})${errPart}${durPart}${tokenPart}`,
+				body,
+			};
+		};
+
+		const renderToolsDetailsSection = (
+			orderedTools: ToolPipelineItem[],
+			turnTokens: number,
+			finalized: boolean,
+		): string => {
+			const parts = renderToolsParts(orderedTools, turnTokens, finalized);
+			if (!parts) return "";
+			return `<details><summary>${parts.summary}</summary>\n\n${parts.body}\n\n</details>`;
 		};
 
 		const buildFooterTag = (usage?: AcpPromptResult["usage"], highlightPrefix?: string): string => {
@@ -746,8 +785,11 @@ async function executeTurn(
 		} => {
 			const finalizeTools = Boolean(opts?.finalizeTools);
 			const orderedTools = getToolListSnapshot(finalizeTools);
-			const rawReply = accumulatedText.trim();
-			let markdown = rawReply
+			const rawSource = !isPrivate
+				? accumulatedText.slice(groupVisibleStartOffset)
+				: accumulatedText;
+			const rawReply = rawSource.trim();
+			const baseBody = rawReply
 				? enhanceReplyToRichMarkdown(rawReply, { isFa })
 				: opts?.steered
 					? "_Steered to new instruction._"
@@ -759,6 +801,41 @@ async function executeTurn(
 								? "_Turn cancelled._"
 								: "_Completed with no text output._";
 
+			const turnTokens = computeTurnTokens(opts?.usage);
+			const highlightLabel = opts?.steered
+				? "Steered"
+				: opts?.stoppedByUser
+					? "Stopped"
+					: undefined;
+			const footerTag = buildFooterTag(opts?.usage, highlightLabel);
+
+			if (!isPrivate) {
+				const progressSection = renderTurnProgressMarkdown({
+					steps: progress.getSteps(),
+					tasks: progress.getTasks(),
+					maxChars: 1400,
+					collapsibleSteps: false,
+					swarmTitle: progress.getSwarmTitle(),
+				});
+				const toolParts = renderToolsParts(orderedTools, turnTokens, finalizeTools);
+				const markdown = wrapGroupCollapsedOutput({
+					body: baseBody,
+					thoughtText: groupThoughtText,
+					intermediateOutput: getGroupIntermediateOutput(),
+					progressMarkdown: progressSection,
+					toolsMarkdown: toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "",
+					footer: footerTag,
+					notice: opts?.stillRunning ? buildStillRunningNotice() : "",
+				});
+				return {
+					markdown,
+					hasAuthorStructure: true,
+					orderedTools,
+					progressSection,
+				};
+			}
+
+			let markdown = baseBody;
 			const progressSection = progress.renderFinal(1400);
 			if (progressSection) {
 				markdown = `${markdown}\n\n${progressSection}`;
@@ -773,7 +850,6 @@ async function executeTurn(
 					(markdown.includes("#") && ATX_HEADING_RE.test(markdown)) ||
 					(markdown.includes("|") && PIPE_TABLE_ROW_RE.test(markdown));
 
-			const turnTokens = computeTurnTokens(opts?.usage);
 			if (orderedTools.length > 0) {
 				const toolSection = renderToolsDetailsSection(orderedTools, turnTokens, finalizeTools);
 				markdown = `${markdown}\n\n${toolSection}`;
@@ -783,12 +859,6 @@ async function executeTurn(
 				markdown = `${markdown.trimEnd()}\n\n${buildStillRunningNotice()}`;
 			}
 
-			const highlightLabel = opts?.steered
-				? "Steered"
-				: opts?.stoppedByUser
-					? "Stopped"
-					: undefined;
-			const footerTag = buildFooterTag(opts?.usage, highlightLabel);
 			if (footerTag) {
 				markdown = `${markdown.trimEnd()}\n\n${footerTag}`;
 			}
@@ -1016,6 +1086,8 @@ async function executeTurn(
 				tasks: progress.getTasks(),
 				elapsedMs: now - turnStartedAt,
 				swarmTitle: progress.getSwarmTitle(),
+				thoughtText: groupThoughtText,
+				previousOutput: getGroupIntermediateOutput(),
 			});
 			if (!md || md === lastGroupStatusMd) return;
 			lastGroupEditAt = now;
@@ -1051,9 +1123,17 @@ async function executeTurn(
 
 			switch (update.sessionUpdate) {
 				case "agent_thought_chunk": {
-					if (!canUseDraft() || accumulatedText.length > 0) return;
 					const chunk = update.content.text ?? "";
 					if (!chunk) return;
+					if (!isPrivate) {
+						groupThoughtText += chunk;
+						if (groupThoughtText.length > 16_000) {
+							groupThoughtText = groupThoughtText.slice(-16_000);
+						}
+						maybeUpdateGroupStatus();
+						return;
+					}
+					if (!canUseDraft() || accumulatedText.length > 0) return;
 					const latest = extractLastNonEmptyLine(chunk);
 					if (!latest) return;
 					const preview = latest.length > 72 ? `${latest.slice(0, 69)}...` : latest;
@@ -1150,6 +1230,9 @@ async function executeTurn(
 						: summarizeArgs(update.args ?? update.rawInput) || existing?.preview || title;
 
 					if (!existing) {
+						if (!isPrivate && accumulatedText.length > groupVisibleStartOffset) {
+							sawToolSinceText = true;
+						}
 						roundCounter += 1;
 						toolIndex.set(id, tools.length);
 						tools.push({
@@ -1200,6 +1283,10 @@ async function executeTurn(
 				case "agent_message_chunk": {
 					const chunk = update.content.text ?? "";
 					if (!chunk) return;
+					if (!isPrivate && sawToolSinceText && NON_WHITESPACE_RE.test(chunk)) {
+						groupVisibleStartOffset = accumulatedText.length;
+						sawToolSinceText = false;
+					}
 					accumulatedText += chunk;
 					if (!hasNonWhitespaceText && NON_WHITESPACE_RE.test(chunk)) {
 						hasNonWhitespaceText = true;
@@ -1223,6 +1310,9 @@ async function executeTurn(
 					break;
 				}
 				case "current_mode_update": {
+					if (currentRecord.modeId === BYPASS_MODE_ID) {
+						break;
+					}
 					currentRecord = { ...currentRecord, modeId: update.currentModeId };
 					deps.store.updateSettings(key, deps.config.defaultCwd, {
 						modeId: update.currentModeId,
@@ -1231,7 +1321,7 @@ async function executeTurn(
 				}
 				case "config_option_update": {
 					const modelOpt = update.configOptions.find((o) => o.id === "model");
-					const effortOpt = update.configOptions.find((o) => o.id === "thought_level");
+					const effortOpt = findEffortConfigOption(update.configOptions);
 					const savedEffort = currentRecord.thoughtLevel;
 					const hasSavedNonNone = Boolean(
 						savedEffort && savedEffort !== "none" && savedEffort !== "off",
@@ -1332,17 +1422,44 @@ async function executeTurn(
 			})
 		) {
 			const orderedTools = getToolListSnapshot(true);
-			const progressSection = progress.renderFinal(1400);
-			const introText = stripFallbackQuestionText(accumulatedText, pendingQuestions);
-			const hasExtraBlocks = orderedTools.length > 0 || Boolean(progressSection);
+			const progressSection = !isPrivate
+				? renderTurnProgressMarkdown({
+						steps: progress.getSteps(),
+						tasks: progress.getTasks(),
+						maxChars: 1400,
+						collapsibleSteps: false,
+						swarmTitle: progress.getSwarmTitle(),
+					})
+				: progress.renderFinal(1400);
+			const introSource = !isPrivate
+				? accumulatedText.slice(groupVisibleStartOffset)
+				: accumulatedText;
+			const introText = stripFallbackQuestionText(introSource, pendingQuestions);
+			const intermediateOutput = !isPrivate ? getGroupIntermediateOutput() : "";
+			const hasExtraBlocks =
+				orderedTools.length > 0 ||
+				Boolean(progressSection) ||
+				(!isPrivate && (Boolean(groupThoughtText.trim()) || Boolean(intermediateOutput)));
 			if (introText || hasExtraBlocks) {
-				let introMd = introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "";
-				if (progressSection) {
-					introMd = introMd ? `${introMd}\n\n${progressSection}` : progressSection;
-				}
-				if (orderedTools.length > 0) {
-					const toolSection = renderToolsDetailsSection(orderedTools, 0, true);
-					introMd = introMd ? `${introMd}\n\n${toolSection}` : toolSection;
+				let introMd: string;
+				if (!isPrivate) {
+					const toolParts = renderToolsParts(orderedTools, 0, true);
+					introMd = wrapGroupCollapsedOutput({
+						body: introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "",
+						thoughtText: groupThoughtText,
+						intermediateOutput,
+						progressMarkdown: progressSection,
+						toolsMarkdown: toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "",
+					});
+				} else {
+					introMd = introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "";
+					if (progressSection) {
+						introMd = introMd ? `${introMd}\n\n${progressSection}` : progressSection;
+					}
+					if (orderedTools.length > 0) {
+						const toolSection = renderToolsDetailsSection(orderedTools, 0, true);
+						introMd = introMd ? `${introMd}\n\n${toolSection}` : toolSection;
+					}
 				}
 				await sendRichMessage(ctx.api, chatId, introMd, {
 					draftId: claimDraftId(),

@@ -57,6 +57,34 @@ const SetConfigResultSchema = z.object({
 
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
 const LIST_SESSIONS_CACHE_TTL_MS = 8_000;
+const EFFORT_OPTION_IDS = new Set(["reasoning_effort", "thought_level", "effort"]);
+
+/** Find the session's reasoning/effort config option across codex-acp and legacy/mock schemas. */
+export function findEffortConfigOption(
+	configOptions: readonly AcpConfigOption[] | undefined,
+): AcpConfigOption | undefined {
+	if (!configOptions || configOptions.length === 0) return undefined;
+	return (
+		configOptions.find((o) => o.id === "reasoning_effort") ??
+		configOptions.find((o) => o.category === "thought_level") ??
+		configOptions.find((o) => o.id === "thought_level") ??
+		configOptions.find((o) => o.id === "effort")
+	);
+}
+
+/** Resolve an effort alias (e.g. `thought_level` / `effort`) to the session's actual config option id. */
+export function resolveEffortConfigId(
+	configOptions: readonly AcpConfigOption[] | undefined,
+	requestedId: string,
+): string {
+	if (!configOptions || configOptions.length === 0) return requestedId;
+	if (configOptions.some((o) => o.id === requestedId)) return requestedId;
+	if (EFFORT_OPTION_IDS.has(requestedId)) {
+		const effortOpt = findEffortConfigOption(configOptions);
+		if (effortOpt) return effortOpt.id;
+	}
+	return requestedId;
+}
 
 /** Persistent JSON-RPC 2.0 client over `codex-acp` stdio. */
 export class AcpClient {
@@ -103,6 +131,11 @@ export class AcpClient {
 
 	getSessionCache(sessionId: string): AcpSessionCache | undefined {
 		return this.sessionCache.get(sessionId);
+	}
+
+	setCachedUsage(sessionId: string, usage: { used: number; size: number } | undefined): void {
+		const cache = this.ensureSessionCache(sessionId);
+		cache.usage = usage;
 	}
 
 	onSessionUpdate(sessionId: string, handler: SessionUpdateHandler): () => void {
@@ -657,12 +690,34 @@ export class AcpClient {
 		configId: string,
 		value: string,
 	): Promise<readonly AcpConfigOption[]> {
-		const res = await this.request("session/set_config_option", { sessionId, configId, value });
+		const existingCache = this.sessionCache.get(sessionId);
+		const resolvedConfigId = resolveEffortConfigId(existingCache?.configOptions, configId);
+		let resolvedValue = value;
+		const targetOpt = existingCache?.configOptions.find((o) => o.id === resolvedConfigId);
+		const isEffortOpt =
+			targetOpt !== undefined &&
+			(EFFORT_OPTION_IDS.has(targetOpt.id) || targetOpt.category === "thought_level");
+		if (isEffortOpt && targetOpt.options.length > 0) {
+			const lower = value.toLowerCase();
+			const match = targetOpt.options.find((o) => o.value.toLowerCase() === lower);
+			if (!match) {
+				const valid = targetOpt.options.map((o) => o.value).join(", ");
+				throw new Error(
+					`Invalid ${resolvedConfigId} value "${value}". Valid values: ${valid}`,
+				);
+			}
+			resolvedValue = match.value;
+		}
+		const res = await this.request("session/set_config_option", {
+			sessionId,
+			configId: resolvedConfigId,
+			value: resolvedValue,
+		});
 		const parsed = SetConfigResultSchema.parse(res);
 		const cache = this.ensureSessionCache(sessionId);
 		cache.configOptions = parsed.configOptions;
-		if (configId === "model" && cache.models) {
-			cache.models = { ...cache.models, currentModelId: value };
+		if (resolvedConfigId === "model" && cache.models) {
+			cache.models = { ...cache.models, currentModelId: resolvedValue };
 		}
 		return parsed.configOptions;
 	}
