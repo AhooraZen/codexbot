@@ -636,13 +636,16 @@ describe("codexbot live E2E against real codex-acp + mock OpenAI Responses API",
 			expect(denyBtn).toBeTruthy();
 
 			await dispatch(makeCallbackUpdate(nextUpdateId++, "cb-perm-deny", denyBtn!.data, PV_CHAT_ID, promptMsgId));
-			for (const c of apiCalls) {
-				if (c.method === "deleteMessage" && typeof c.payload.message_id === "number") {
-					deletedIds.push(c.payload.message_id);
-				}
-			}
 			expect(rpcReply).toEqual({ outcome: "selected", optionId: "reject-once" });
-			expect(deletedIds).toContain(promptMsgId);
+			const editCall = apiCalls.find(
+				(c) =>
+					(c.method === "editRichMessage" || c.method === "editMessageText") &&
+					c.payload.message_id === promptMsgId,
+			);
+			expect(editCall).toBeTruthy();
+			const editText = JSON.stringify(editCall?.payload ?? {});
+			expect(editText).toContain("Deny");
+			expect(editText).toContain("deleting in 5s");
 			botBundle.permissions.unbindSession(sessionId);
 		} finally {
 			acp.respondPermission = origRespond;

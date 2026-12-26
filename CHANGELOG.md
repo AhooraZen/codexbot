@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.5] - 2026-12-26
+
+### Changed
+- **Permission prompt auto-delete after 5s**: on every outcome (allow, deny, cancel, timeout), permission prompts now show the decision footer with `deleting in 5s` (buttons removed) and delete themselves after `5s` (`PERMISSION_DELETE_DELAY_MS`).
+
 ## [1.3.4] - 2026-12-26
 
 ### Changed

@@ -25,6 +25,7 @@ interface PendingPermission {
 }
 
 const PERMISSION_TTL_MS = 5 * 60_000;
+export const PERMISSION_DELETE_DELAY_MS = 5_000;
 
 function isDenyOption(opt: AcpPermissionOption): boolean {
 	const kind = (opt.kind ?? opt.optionId).toLowerCase();
@@ -80,11 +81,25 @@ export class PermissionBroker {
 	private readonly autoApproveSessions = new Set<string>();
 	private readonly sessionGen = new Map<string, number>();
 	private readonly pending = new Map<string, PendingPermission>();
+	private readonly deleteDelayMs: number;
 
-	constructor(acp: AcpClient, api: Api, allowedUserIds: ReadonlySet<number>) {
+	constructor(
+		acp: AcpClient,
+		api: Api,
+		allowedUserIds: ReadonlySet<number>,
+		deleteDelayMs = PERMISSION_DELETE_DELAY_MS,
+	) {
 		this.acp = acp;
 		this.api = api;
 		this.allowedUserIds = allowedUserIds;
+		this.deleteDelayMs = deleteDelayMs;
+	}
+
+	private scheduleDelete(chatId: number, messageId: number): void {
+		const timer = setTimeout(() => {
+			void this.api.deleteMessage(chatId, messageId).catch(() => {});
+		}, this.deleteDelayMs);
+		timer.unref?.();
 	}
 
 	bindSession(sessionId: string, target: SessionTarget): void {
@@ -211,12 +226,13 @@ export class PermissionBroker {
 		if ((this.sessionGen.get(req.sessionId) ?? 0) !== gen) {
 			this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
 			if (sentMsgId) {
-				const updated = `${summaryMarkdown}\n\n<footer>✗ Decision: ==Cancelled==</footer>`;
+				const updated = `${summaryMarkdown}\n\n<footer>✗ Decision: ==Cancelled== · deleting in ${Math.round(this.deleteDelayMs / 1000)}s</footer>`;
 				void editRichMessage(this.api, target.chatId, sentMsgId, updated, {
 					threadId: target.threadId,
 					noCollapse: true,
 					other: { reply_markup: { inline_keyboard: [] } },
 				}).catch(() => {});
+				this.scheduleDelete(target.chatId, sentMsgId);
 			}
 			return;
 		}
@@ -280,10 +296,16 @@ export class PermissionBroker {
 		const decisionMark = isDenyOption(chosen) ? "✗" : "✓";
 		const ack = ctx.answerCallbackQuery({ text: `${decisionMark} ${chosen.name}` }).catch(() => {});
 		if (entry.messageId) {
+			const updated = `${entry.summaryMarkdown}\n\n<footer>${decisionMark} Decision: ==${chosen.name}== · deleting in ${Math.round(this.deleteDelayMs / 1000)}s</footer>`;
 			await Promise.all([
 				ack,
-				this.api.deleteMessage(entry.target.chatId, entry.messageId).catch(() => {}),
+				editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
+					threadId: entry.target.threadId,
+					noCollapse: true,
+					other: { reply_markup: { inline_keyboard: [] } },
+				}).catch(() => {}),
 			]);
+			this.scheduleDelete(entry.target.chatId, entry.messageId);
 		} else {
 			await ack;
 		}
@@ -298,12 +320,13 @@ export class PermissionBroker {
 			this.pending.delete(token);
 			this.acp.respondPermission(entry.req.rpcId, { outcome: "cancelled" });
 			if (entry.messageId) {
-				const updated = `${entry.summaryMarkdown}\n\n<footer>✗ Decision: ==Cancelled==</footer>`;
+				const updated = `${entry.summaryMarkdown}\n\n<footer>✗ Decision: ==Cancelled== · deleting in ${Math.round(this.deleteDelayMs / 1000)}s</footer>`;
 				void editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
 					threadId: entry.target.threadId,
 					noCollapse: true,
 					other: { reply_markup: { inline_keyboard: [] } },
 				}).catch(() => {});
+				this.scheduleDelete(entry.target.chatId, entry.messageId);
 			}
 		}
 	}
@@ -314,12 +337,13 @@ export class PermissionBroker {
 		this.pending.delete(token);
 		this.acp.respondPermission(entry.req.rpcId, { outcome: "cancelled" });
 		if (entry.messageId) {
-			const updated = `${entry.summaryMarkdown}\n\n<footer>⚠\uFE0E Decision: ==Timed out (cancelled)==</footer>`;
+			const updated = `${entry.summaryMarkdown}\n\n<footer>⚠\uFE0E Decision: ==Timed out (cancelled)== · deleting in ${Math.round(this.deleteDelayMs / 1000)}s</footer>`;
 			await editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
 				threadId: entry.target.threadId,
 				noCollapse: true,
 				other: { reply_markup: { inline_keyboard: [] } },
 			}).catch(() => {});
+			this.scheduleDelete(entry.target.chatId, entry.messageId);
 		}
 	}
 }
