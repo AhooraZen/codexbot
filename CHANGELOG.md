@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.4] - 2026-12-26
+
+### Changed
+- **Modularized `src/handlers/commands.ts`** (`2,636` → `506` LOC) with zero behavior change: extracted `shared.ts`, `model-views.ts`, `info-views.ts`, `sessions-undo.ts`, `turn-actions.ts`, and `callbacks.ts` under `src/handlers/commands/`. All public exports and Codex-specific behavior preserved verbatim.
+
 ## [1.3.2] - 2026-12-26
 
 ### Fixed
