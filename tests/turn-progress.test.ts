@@ -1595,7 +1595,7 @@ describe("Group Option B collapsed <details>, reasoning_effort ID, and Permissio
 			} as never;
 		});
 
-		const broker = new PermissionBroker(acp, bot.api, new Set([42]));
+		const broker = new PermissionBroker(acp, bot.api, new Set([42]), 25);
 		broker.bindSession("s-perm", { chatId: 100, autoApprove: true });
 		await broker.handleRequest({
 			rpcId: "rpc-auto",
@@ -1638,6 +1638,8 @@ describe("Group Option B collapsed <details>, reasoning_effort ID, and Permissio
 			outcome: { outcome: "selected", optionId: "deny" },
 		});
 		expect(toasts).toEqual(["✗ Deny"]);
+		expect(deleted).toEqual([]);
+		await Bun.sleep(60);
 		expect(deleted).toEqual([{ chatId: 100, messageId: 777 }]);
 	});
 });
