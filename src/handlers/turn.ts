@@ -822,10 +822,16 @@ async function executeTurn(
 					swarmTitle: progress.getSwarmTitle(),
 				});
 				const toolParts = renderToolsParts(orderedTools, turnTokens, finalizeTools);
+				const isFinalComplete =
+					Boolean(opts?.finalizeTools) &&
+					!opts?.stillRunning &&
+					!opts?.stoppedByUser &&
+					!opts?.steered;
+				const intermediateOutput = isFinalComplete ? "" : getGroupIntermediateOutput();
 				const markdown = wrapGroupCollapsedOutput({
 					body: baseBody,
 					thoughtText: groupThoughtText,
-					intermediateOutput: getGroupIntermediateOutput(),
+					intermediateOutput,
 					progressMarkdown: progressSection,
 					toolsMarkdown: toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "",
 					footer: footerTag,

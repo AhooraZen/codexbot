@@ -1532,9 +1532,202 @@ describe("Group Option B collapsed <details>, reasoning_effort ID, and Permissio
 		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeLessThan(innerEnd);
 		expect(wrapped.indexOf("read_file")).toBeGreaterThan(innerStart);
 		expect(wrapped.indexOf("read_file")).toBeLessThan(innerEnd);
-		expect(wrapped.indexOf("<footer>==Done== · GPT-5 Codex</footer>")).toBeGreaterThan(innerEnd);
-		expect(wrapped.indexOf("<footer>==Done== · GPT-5 Codex</footer>")).toBeLessThan(outerEnd);
+		expect(wrapped.indexOf('<footer>==Done== · GPT-5 Codex</footer>')).toBeGreaterThan(innerEnd);
+		expect(wrapped.indexOf('<footer>==Done== · GPT-5 Codex</footer>')).toBeLessThan(outerEnd);
 		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(outerEnd);
+	});
+
+	test("sanitizePreviousOutput renders <aside>/<cite>/<footer> cleanly in group Previous output without raw tags or buttons", () => {
+		const prev =
+			'<aside>Running...<cite>repo · branch</cite></aside>\n<tg-button-row><tg-button type="callback_data" data="x">Btn</tg-button></tg-button-row>\n<footer>note</footer>';
+
+		const progressMd = renderGroupProgressRichMarkdown({
+			previousOutput: prev,
+			tools: [],
+			steps: [],
+			tasks: [],
+			elapsedMs: 5_000,
+		});
+		const prevSection = progressMd.slice(
+			progressMd.indexOf("**Previous output**"),
+			progressMd.indexOf("</details>"),
+		);
+		expect(prevSection).toContain("> Running...");
+		expect(prevSection).toContain("> — *repo · branch*");
+		expect(prevSection).toContain("*note*");
+		expect(prevSection).not.toContain("<aside>");
+		expect(prevSection).not.toContain("<cite>");
+		expect(prevSection).not.toContain("<footer>");
+		expect(prevSection).not.toContain("&lt;aside&gt;");
+		expect(prevSection).not.toContain("&lt;cite&gt;");
+		expect(prevSection).not.toContain("<tg-button-row");
+
+		const wrapped = wrapGroupCollapsedOutput({
+			body: "Stopped early.",
+			intermediateOutput: prev,
+		});
+		expect(wrapped).toContain("> Running...");
+		expect(wrapped).toContain("> — *repo · branch*");
+		expect(wrapped).toContain("*note*");
+		expect(wrapped).not.toContain("<aside>");
+		expect(wrapped).not.toContain("<cite>");
+		expect(wrapped).not.toContain("<footer>");
+		expect(wrapped).not.toContain("&lt;aside&gt;");
+		expect(wrapped).not.toContain("&lt;cite&gt;");
+		expect(wrapped).not.toContain("<tg-button-row");
+	});
+
+	test("group runTurn drops pre-tool intermediate output on final complete; PV stays untouched", async () => {
+		const updates: AcpSessionUpdate[] = [
+			{
+				sessionUpdate: "agent_thought_chunk",
+				content: { type: "text", text: "<tg-thinking>drop</tg-thinking>Checking app state first." },
+			},
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Let me inspect the config..." },
+			},
+			{
+				sessionUpdate: "plan",
+				entries: [
+					{ content: "Read config", status: "done" },
+					{ content: "Report result", status: "in_progress" },
+				],
+			},
+			{
+				sessionUpdate: "tool_call",
+				toolCallId: "tc-grp-1",
+				name: "read_file",
+				kind: "read",
+				status: "completed",
+				args: { Path: "src/config.ts" },
+			},
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: {
+					type: "text",
+					text: 'Final answer: healthy.\n\n<tg-button-row><tg-button type="url" url="https://example.com">Open</tg-button></tg-button-row>',
+				},
+			},
+		];
+
+		const root = makeTempDir("codexbot-grp-details-");
+		const dataDir = join(root, "data");
+		const cwd = join(root, "proj");
+		mkdirSync(dataDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const store = new SessionStore(dataDir);
+		stores.push(store);
+		store.upsertChatSession(chatKey(-5555), { sessionId: "sess-grp-1", cwd });
+		store.upsertChatSession(chatKey(5555), { sessionId: "sess-grp-1", cwd });
+
+		const listeners = new Map<string, Set<(u: AcpSessionUpdate) => void>>();
+		const acp = {
+			isSessionAttached: () => true,
+			getSessionCache: () => ({
+				sessionId: "sess-grp-1",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gpt-5-codex", options: [] },
+				],
+				availableCommands: [],
+			}),
+			onSessionUpdate: (sid: string, fn: (u: AcpSessionUpdate) => void) => {
+				let set = listeners.get(sid);
+				if (!set) {
+					set = new Set();
+					listeners.set(sid, set);
+				}
+				set.add(fn);
+				return () => set?.delete(fn);
+			},
+			prompt: async (sid: string) => {
+				for (const u of updates) {
+					await new Promise((r) => setTimeout(r, 5));
+					for (const fn of listeners.get(sid) ?? []) fn(u);
+				}
+				await new Promise((r) => setTimeout(r, 5));
+				return { stopReason: "end_turn", usage: { totalTokens: 900 } };
+			},
+			cancel: () => {},
+		} as unknown as AcpClient;
+
+		const runForChat = async (chatId: number) => {
+			const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+			const bot = new Bot("123:TEST");
+			bot.api.config.use(async (_prev, method, payload) => {
+				apiCalls.push({ method, payload: payload as Record<string, unknown> });
+				return {
+					ok: true,
+					result: {
+						message_id: 900 + apiCalls.length,
+						date: Math.floor(Date.now() / 1000),
+						chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+						text: "ok",
+					},
+				} as never;
+			});
+			const ctx = {
+				chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+				from: { id: 42, is_bot: false, first_name: "Test" },
+				message: {
+					message_id: 88,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+					text: "check",
+				},
+				api: bot.api,
+			} as unknown as Parameters<typeof runTurn>[0];
+			const deps: BotDeps = {
+				config: {
+					telegramBotToken: "123:TEST",
+					allowedUserIds: new Set([42]),
+					telegramApiRoot: "https://api.telegram.org",
+					defaultCwd: cwd,
+					codexAcpBin: "codex-acp",
+					codexBin: "codex",
+					acpSkipPermissions: true,
+					acpSandbox: false,
+					dataDir,
+				},
+				store,
+				acp,
+				permissions: {
+					bindSession() {},
+					unbindSession() {},
+					cancelForSession() {},
+				} as unknown as PermissionBroker,
+				mcpBridge: {
+					registerTarget() {},
+					getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+				} as unknown as TelegramMcpBridge,
+			};
+			await runTurn(ctx, deps, { overrideText: "check" });
+			const finalSend = [...apiCalls]
+				.reverse()
+				.find((c) => c.method === "sendRichMessage" || c.method === "sendMessage");
+			return String(
+				finalSend?.payload.text ??
+					(finalSend?.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
+					"",
+			);
+		};
+
+		const groupFinal = await runForChat(-5555);
+		expect(groupFinal.match(/<details\b/g)?.length).toBe(2);
+		expect(groupFinal.match(/<\/details>/g)?.length).toBe(2);
+		expect(groupFinal).not.toContain("<details open");
+		expect(groupFinal).not.toContain("<tg-thinking>");
+		expect(groupFinal).not.toContain("drop");
+		expect(groupFinal).not.toContain("Previous output");
+		expect(groupFinal).not.toContain("Let me inspect the config...");
+		expect(groupFinal).toContain("Final answer: healthy.");
+		expect(groupFinal).toContain("Checking app state first.");
+
+		const pvFinal = await runForChat(5555);
+		expect(pvFinal).toContain("<details open>");
+		expect(pvFinal).toContain("Tools (1)");
+		expect(pvFinal).not.toContain("Checking app state first.");
+		expect(pvFinal).toContain("Let me inspect the config...");
 	});
 
 	test("resolves codex-acp reasoning_effort option ID cleanly alongside thought_level", () => {
