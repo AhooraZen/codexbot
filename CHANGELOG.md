@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.10] - 2026-12-28
+
+### Added
+- **Persistent custom group triggers (`telegram_set_group_trigger`)**: mirrored SQLite `bot_settings` table in `src/store.ts`, dynamic `matchAndStripPrefixTrigger()` + `normalizeTriggerPhrases()` in `src/bot.ts`, and `telegram_set_group_trigger` MCP tool (keeps `codex` as default trigger).
+
 ## [1.3.9] - 2026-12-27
 
 ### Changed
