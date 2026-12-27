@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.8] - 2026-12-27
+
+### Changed
+- **Draft streamer & status cards parity**: mirrored `src/telegram/utils/draft-streamer.ts` and `src/telegram/utils/formatter/cards.ts` from `acpbot` (`<tg-thinking>` tag stripping, `renderToolStatusTable` with `maxRows`, `!isPrivateChat` guard on `pushDelta`).
+
 ## [1.3.7] - 2026-12-27
 
 ### Fixed
