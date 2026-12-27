@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.9] - 2026-12-27
+
+### Changed
+- **Skip duplicate self-bot reply dumps**: mirrored `formatReplyContextPrefix()` change in `src/telegram/utils/quote.ts` to skip the full `> [Replying to message]` prefix when replying directly to this bot's own message (already in session history). Explicit partial quotes and replies to other bots/users remain included.
+
 ## [1.3.8] - 2026-12-27
 
 ### Changed
