@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.12] - 2026-12-29
+
+### Performance
+- Upgraded `AcpClient.listSessions` cache to 45s fresh / 3m stale-while-revalidate (matching `acpbot`) so `/sessions` opens instantly.
+
 ## [1.3.11] - 2026-12-29
 
 ### Changed
