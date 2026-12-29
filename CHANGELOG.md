@@ -3,6 +3,12 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.13] - 2026-12-29
+
+### Changed
+- **Compact Bot API 10.5 flowing chip menus (`RichTextButton` + `style="link"`)**:
+  - Mirrored compact native `<p><tg-button>` chip layout and centered borderless `style="link"` navigation rows in `/status`, `/usage`, and `/env` (`src/handlers/commands/info-views.ts`).
+
 ## [1.3.12] - 2026-12-29
 
 ### Performance

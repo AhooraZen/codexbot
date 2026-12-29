@@ -19,6 +19,7 @@ import {
 } from "../turn";
 import {
 	COMMANDS_PER_PAGE,
+	renderInlineButtons,
 	type RichBtnSpec,
 	escapeCell,
 	formatDurationUptime,
@@ -107,45 +108,40 @@ export async function buildDashboardView(
 		...tableRows.map(([k, v]) => `| **${k}** | ${v} |`),
 	].join("\n");
 
-	const buttons: RichBtnSpec[][] = [
-		...(activeTurn
-			? [[{ text: "Stop Active Turn", data: "turn:stop", style: "danger" as const }]]
-			: []),
-		[
-			{ text: "Model", data: "menu:model", style: "primary" },
-			{ text: "Effort", data: "menu:effort" },
-			{ text: "Mode", data: "menu:mode" },
-		],
-		[
-			{ text: "Usage", data: "menu:usage" },
-			{ text: "Context", data: "menu:context" },
-			{ text: "Compact", data: "menu:compact" },
-		],
-		[
-			{ text: "Sessions", data: "menu:sessions" },
-			{ text: "New Session", data: "sess:new", style: "success" },
-		],
-		[
-			{ text: "Undo", data: "menu:undo" },
-			{ text: "Env", data: "menu:env" },
-		],
-		[
-			{ text: "Commands", data: "menu:commands" },
-			{ text: "↻ Refresh", data: "menu:status" },
-		],
+	const stopRow = activeTurn
+		? renderButtonRows([[{ text: "Stop Active Turn", data: "turn:stop", style: "danger" }]])
+		: "";
+	const actionChips = renderInlineButtons([
+		{ text: "Model", data: "menu:model", style: "primary" },
+		{ text: "Effort", data: "menu:effort" },
+		{ text: "Mode", data: "menu:mode" },
+		{ text: "Usage", data: "menu:usage" },
+		{ text: "Context", data: "menu:context" },
+		{ text: "Compact", data: "menu:compact" },
+		{ text: "Sessions", data: "menu:sessions" },
+		{ text: "New Session", data: "sess:new", style: "success" },
+		{ text: "Undo", data: "menu:undo" },
+		{ text: "Env", data: "menu:env" },
+		{ text: "Commands", data: "menu:commands" },
 		...(rec.sessionId
 			? [
-					[
-						{
-							text: "Copy CLI Resume",
-							type: "copy_text" as const,
-							copyText: `codex resume ${rec.sessionId}`,
-						},
-						{ text: "Fork Session", data: "sess:fork" },
-					],
+					{
+						text: "Copy Resume",
+						type: "copy_text" as const,
+						copyText: `codex resume ${rec.sessionId}`,
+					},
 				]
 			: []),
-	];
+	]);
+	const navLinks = renderButtonRows([
+		{
+			align: "center",
+			buttons: [
+				{ text: "↻ Refresh", data: "menu:status", style: "link" },
+				...(rec.sessionId ? [{ text: "Fork Session", data: "sess:fork", style: "link" as const }] : []),
+			],
+		},
+	]);
 
 	const footerText = rec.sessionId
 		? `Codex ACP · CLI resume ==codex resume ${sanitizeFooterText(rec.sessionId.slice(0, 8))}==`
@@ -158,8 +154,11 @@ export async function buildDashboardView(
 		...(extraSection ? ["", extraSection] : []),
 		"",
 		`<footer>${footerText}</footer>`,
+		...(stopRow ? ["", stopRow] : []),
 		"",
-		renderButtonRows(buttons),
+		actionChips,
+		"",
+		navLinks,
 	].join("\n");
 	return { md };
 }
@@ -187,16 +186,20 @@ export async function buildUsageView(deps: BotDeps, chatId: number, threadId?: n
 		`| **ACP** | ${deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby"} |`,
 	];
 
-	const buttons = renderButtonRows([
-		[
+	const buttons = [
+		renderInlineButtons([
 			{ text: "↻ Refresh", data: "menu:usage", style: "primary" },
 			{ text: "Model", data: "menu:model" },
-		],
-		[
 			{ text: "Env", data: "menu:env" },
-			{ text: "← Back", data: "menu:status" },
-		],
-	]);
+		]),
+		"",
+		renderButtonRows([
+			{
+				align: "center",
+				buttons: [{ text: "← Back", data: "menu:status", style: "link" }],
+			},
+		]),
+	].join("\n");
 
 	const md = [
 		"## Context & Usage",
@@ -249,16 +252,20 @@ export async function buildEnvView(deps: BotDeps, chatId: number, threadId?: num
 		...mcpRows,
 	].join("\n");
 
-	const buttons = renderButtonRows([
-		[
+	const buttons = [
+		renderInlineButtons([
 			{ text: "↻ Refresh", data: "menu:env", style: "primary" },
 			{ text: "Commands", data: "menu:commands" },
-		],
-		[
 			{ text: "Usage", data: "menu:usage" },
-			{ text: "← Back", data: "menu:status" },
-		],
-	]);
+		]),
+		"",
+		renderButtonRows([
+			{
+				align: "center",
+				buttons: [{ text: "← Back", data: "menu:status", style: "link" }],
+			},
+		]),
+	].join("\n");
 
 	const md = [
 		"## Codex Environment",
