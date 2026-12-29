@@ -3,6 +3,14 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.11] - 2026-12-29
+
+### Changed
+- **Mobile-first Rich Message button layouts & Bot API 10.4 parser parity**:
+  - Mirrored smart mobile row auto-packing (`packButtonsForMobile`), `align`, `type="disabled"`, `style="link"`, `icon-custom-emoji-id`, and `renderInlineButtons()` in `src/handlers/commands/shared.ts`.
+  - Updated `/status`, `/usage`, `/env`, and `/undo` menus to eliminate cramped 4-button rows on mobile and use native `disabled` pagination pills.
+  - Mirrored `code-parser.ts` (`style: "link"` strip on fallback) and `rich-markdown.ts` (empty `<p></p>` strip) from `acpbot`.
+
 ## [1.3.10] - 2026-12-28
 
 ### Added

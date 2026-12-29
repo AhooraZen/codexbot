@@ -117,18 +117,22 @@ export async function buildDashboardView(
 			{ text: "Mode", data: "menu:mode" },
 		],
 		[
-			{ text: "Context", data: "menu:context" },
 			{ text: "Usage", data: "menu:usage" },
+			{ text: "Context", data: "menu:context" },
 			{ text: "Compact", data: "menu:compact" },
-			{ text: "Sessions", data: "menu:sessions" },
 		],
 		[
-			{ text: "Env", data: "menu:env" },
-			{ text: "Commands", data: "menu:commands" },
-			{ text: "Undo", data: "menu:undo" },
+			{ text: "Sessions", data: "menu:sessions" },
 			{ text: "New Session", data: "sess:new", style: "success" },
 		],
-		[{ text: "Refresh", data: "menu:status" }],
+		[
+			{ text: "Undo", data: "menu:undo" },
+			{ text: "Env", data: "menu:env" },
+		],
+		[
+			{ text: "Commands", data: "menu:commands" },
+			{ text: "↻ Refresh", data: "menu:status" },
+		],
 		...(rec.sessionId
 			? [
 					[
@@ -185,8 +189,10 @@ export async function buildUsageView(deps: BotDeps, chatId: number, threadId?: n
 
 	const buttons = renderButtonRows([
 		[
-			{ text: "Refresh", data: "menu:usage", style: "primary" },
+			{ text: "↻ Refresh", data: "menu:usage", style: "primary" },
 			{ text: "Model", data: "menu:model" },
+		],
+		[
 			{ text: "Env", data: "menu:env" },
 			{ text: "← Back", data: "menu:status" },
 		],
@@ -245,8 +251,10 @@ export async function buildEnvView(deps: BotDeps, chatId: number, threadId?: num
 
 	const buttons = renderButtonRows([
 		[
-			{ text: "Refresh", data: "menu:env", style: "primary" },
+			{ text: "↻ Refresh", data: "menu:env", style: "primary" },
 			{ text: "Commands", data: "menu:commands" },
+		],
+		[
 			{ text: "Usage", data: "menu:usage" },
 			{ text: "← Back", data: "menu:status" },
 		],
