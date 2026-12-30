@@ -37,16 +37,16 @@ jobs:
           CORE_REPO: AhooraZen/acpbot
         run: |
           mkdir -p release-assets
-          CORE_URL_LATEST="https://github.com/${CORE_REPO}/releases/latest/download"
-          CORE_URL_FALLBACK="https://github.com/${CORE_REPO}/releases/download/bot-core-latest"
+          CORE_URL_LATEST="https://github.com/${CORE_REPO}/releases/download/bot-core-latest"
+          CORE_URL_FALLBACK="https://github.com/${CORE_REPO}/releases/latest/download"
           DOWNLOADED=0
 
-          if gh release download --repo "$CORE_REPO" --dir release-assets \
+          if gh release download bot-core-latest --repo "$CORE_REPO" --dir release-assets \
             --pattern "libbot_core-*" \
             --pattern "bot_core-*" \
             --pattern "SHA256SUMS" 2>/dev/null; then
             DOWNLOADED=1
-          elif gh release download bot-core-latest --repo "$CORE_REPO" --dir release-assets \
+          elif gh release download --repo "$CORE_REPO" --dir release-assets \
             --pattern "libbot_core-*" \
             --pattern "bot_core-*" \
             --pattern "SHA256SUMS" 2>/dev/null; then
