@@ -95,7 +95,7 @@ Don't run two bot instances with the same `TELEGRAM_BOT_TOKEN` at the same time.
 | `TELEGRAM_BOT_TOKEN` | Yes | — | Token from `@BotFather`. |
 | `ALLOWED_USER_IDS` | Yes | — | Comma-separated numeric Telegram user IDs allowed to talk to the bot. |
 | `TELEGRAM_API_ROOT` | No | `https://api.telegram.org` | Custom Bot API server root, if you run one. |
-| `DEFAULT_CWD` | No | `/home/ahoura/Projects` | Starting workspace folder for new sessions. |
+| `DEFAULT_CWD` | No | `~/Projects` (or `~`) | Starting workspace folder for new sessions; falls back to home directory if `~/Projects` does not exist. |
 | `CODEX_ACP_BIN` | No | `codex-acp` | Binary name or path for `@agentclientprotocol/codex-acp`. |
 | `CODEX_BIN` | No | `codex` | Binary name or path for OpenAI Codex CLI (`CODEX_PATH`). |
 | `CODEX_HOME` | No | `~/.codex` | Custom Codex config and state directory. |
