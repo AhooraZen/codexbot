@@ -3,6 +3,12 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.15] - 2026-12-30
+
+### Fixed
+- **Copy button attribute escaping & surrogate-safe truncation**:
+  - Mirrored `escapeBtnAttr` (`&`, `<`, `>`, `"`) in `renderSingleTgButton` and Unicode code-point-safe `clipCopyText()` in `/undo` (`sessions-undo.ts` & `callbacks.ts`) from `acpbot`.
+
 ## [1.3.14] - 2026-12-29
 
 ### Changed
