@@ -3,6 +3,11 @@
 All notable changes to **codexbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [Unreleased]
+
+### Changed
+- Mirrored 1:1 TypeScript fallback parity updates in `src/telegram/utils/formatter/{rich-markdown,code-parser,cards}.ts`, `src/utils/native-core.ts`, and `tests/ts-rust-parity.test.ts` from `acpbot`, and documented parity + direct official Telegram Bot API fetch rules in `AGENTS.md`.
+
 ## [1.3.15] - 2026-12-30
 
 ### Fixed

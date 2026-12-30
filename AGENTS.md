@@ -22,9 +22,16 @@ Mirror shared fixes, formatting/UI updates, scripts, and version/release tooling
 - Context/usage source: no Antigravity-only `gen_metadata` assumptions; use live `usage_update` + `~/.codex/sessions` rollout JSONL where available.
 - Existing Codex UX: preserve `/steer`, `/stop`, `/fork`, `/sessions`, `/compact` when syncing `src/handlers/commands.ts` or `src/handlers/turn.ts`.
 
+## Native Core <-> TS Fallback Parity (`libbot_core` <-> `src/`)
+- Maintain strict **1:1 parity** between Rust `libbot_core` (`/home/ahoura/AiChatBot/crates/bot_core/`) and TypeScript fallback implementations in `src/telegram/utils/formatter/*` and `src/utils/native-core.ts`.
+- Any change to formatter, button, Rich Message, sanitizer, splitter, Persian/RTL, card, redactor, token counter, or quote parser behavior MUST update both Rust and TS fallbacks in sync and pass `bun test tests/ts-rust-parity.test.ts` (testing both native `libbot_core.so` and forced `BOT_CORE_LIB=/nonexistent` TS fallback).
+
+## Telegram Bot API Docs (Direct Official Fetch Only)
+- For ANY Telegram Bot API / Rich Message spec, tag, attribute, button style, or length limit check, ALWAYS fetch official docs directly (`curl -sL https://core.telegram.org/bots/api`) — NEVER rely on web search summaries.
+
 ## Verification Before Done
 - `bunx tsc --noEmit`
-- `bun test`
+- `bun test` (includes `tests/ts-rust-parity.test.ts`)
 - `bash -n codexbot.sh install.sh update.sh` (when scripts change)
 - `bun run scripts/check-parity.ts` (when shared modules change)
 
